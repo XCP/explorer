@@ -4,7 +4,6 @@ import { test } from "node:test";
 import {
   CLASSIFY_DUMP_VAULTS_SQL,
   CLASSIFY_SCAM_SHELLS_SQL,
-  CLEAR_STALE_SCAM_SELLERS_SQL,
   ENSURE_DUMP_SIGNAL_ROWS_SQL,
   ENSURE_SHELL_SIGNAL_ROWS_SQL,
   ENSURE_VAULT_SCAM_SIGNAL_ROWS_SQL,
@@ -57,7 +56,6 @@ test("Emblem scam attribution converges without reset-first writes", () => {
     ENSURE_VAULT_SIGNAL_ROWS_SQL,
     REFRESH_VAULT_FLAGS_SQL,
     REFRESH_SCAM_SELLERS_SQL,
-    CLEAR_STALE_SCAM_SELLERS_SQL,
     ENSURE_SHELL_SIGNAL_ROWS_SQL,
     REFRESH_SHELL_SIGNALS_SQL,
     CLASSIFY_DUMP_VAULTS_SQL,
@@ -107,5 +105,9 @@ test("Emblem scam attribution converges without reset-first writes", () => {
   db.exec(REFRESH_SCAM_SELLERS_SQL);
   db.exec(REFRESH_SHELL_SIGNALS_SQL);
   assert.equal(db.prepare(`SELECT scams FROM emblem_scam_sellers WHERE seller_id=1`).get()?.scams, 1);
+  assert.equal(db.prepare(REFRESH_SCAM_SELLERS_SQL).run().changes, 0);
+  db.exec("DELETE FROM emblem_sales WHERE seller_id=1");
+  assert.equal(db.prepare(REFRESH_SCAM_SELLERS_SQL).run().changes, 1);
+  assert.equal(db.prepare("SELECT scams FROM emblem_scam_sellers WHERE seller_id=1").get()?.scams, 0);
   db.close();
 });

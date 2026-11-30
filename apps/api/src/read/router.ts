@@ -43,11 +43,11 @@ read.use("*", async (c, next) => {
   const reportTtl: Record<string, number> = {
     "/v2/addresses/census": 604800,
     "/v2/price": 300,
-    "/v2/price/ticker": 120,
+    "/v2/price/ticker": 300,
     "/v2/price/ohlc": 3600,
   };
   const report = reportTtl[keyUrl.pathname];
-  if (graphKind || report) {
+  if (graphKind || report || keyUrl.pathname === "/v2/status") {
     const limit = keyUrl.searchParams.get("limit");
     keyUrl.search = "";
     if (graphKind) keyUrl.searchParams.set("limit", String(graphLimit(graphKind, limit ?? undefined)));
