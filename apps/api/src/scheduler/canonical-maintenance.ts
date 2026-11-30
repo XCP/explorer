@@ -31,7 +31,7 @@ import { runScheduledJob } from "#api/scheduler/job";
 import { withCanonicalMaintenanceLease } from "#api/scheduler/maintenance-lease";
 
 const maybeAnalyze = (env: Env) =>
-  runCoreBlockGated(env.CORE_DB, "last_analyze_blk", 1008, () => env.CORE_DB.prepare(`ANALYZE`).run());
+  runCoreBlockGated(env.CORE_DB, "last_analyze_blk", 1008, () => env.CORE_DB.prepare(`PRAGMA optimize`).run());
 
 const maybeCrawlCollections = (env: Env) =>
   runCoreBlockGated(env.CORE_DB, "collections_synced_blk", 144, () => crawlCollections(env));

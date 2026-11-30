@@ -4,10 +4,6 @@ import { test } from "node:test";
 import {
   CLASSIFY_DUMP_VAULTS_SQL,
   CLASSIFY_SCAM_SHELLS_SQL,
-  CLEAR_STALE_SCAM_SELLERS_SQL,
-  ENSURE_DUMP_SIGNAL_ROWS_SQL,
-  ENSURE_SHELL_SIGNAL_ROWS_SQL,
-  ENSURE_VAULT_SCAM_SIGNAL_ROWS_SQL,
   ENSURE_VAULT_SIGNAL_ROWS_SQL,
   REFRESH_DUMP_SIGNALS_SQL,
   REFRESH_LIKELY_SERVICE_SQL,
@@ -30,6 +26,7 @@ test("Emblem scam attribution converges without reset-first writes", () => {
     CREATE TABLE ethereum_blocks(block_number INTEGER PRIMARY KEY,block_time INTEGER);
     CREATE TABLE emblem_scam_sellers(seller_id INTEGER PRIMARY KEY,scams INTEGER DEFAULT 0);
     CREATE TABLE sends(source_address_id INTEGER,destination_address_id INTEGER,asset_id INTEGER);
+    CREATE INDEX idx_sends_destination_address ON sends(destination_address_id) WHERE destination_address_id IS NOT NULL;
     CREATE TABLE address_signals(address_id INTEGER PRIMARY KEY,shell_scams INTEGER DEFAULT 0,
       dump_scams INTEGER DEFAULT 0,vault_scams INTEGER DEFAULT 0,is_emblem_vault INTEGER DEFAULT 0,
       likely_service INTEGER DEFAULT 0,is_exchange INTEGER DEFAULT 0,is_burn INTEGER DEFAULT 0,
@@ -57,13 +54,9 @@ test("Emblem scam attribution converges without reset-first writes", () => {
     ENSURE_VAULT_SIGNAL_ROWS_SQL,
     REFRESH_VAULT_FLAGS_SQL,
     REFRESH_SCAM_SELLERS_SQL,
-    CLEAR_STALE_SCAM_SELLERS_SQL,
-    ENSURE_SHELL_SIGNAL_ROWS_SQL,
     REFRESH_SHELL_SIGNALS_SQL,
     CLASSIFY_DUMP_VAULTS_SQL,
-    ENSURE_DUMP_SIGNAL_ROWS_SQL,
     REFRESH_DUMP_SIGNALS_SQL,
-    ENSURE_VAULT_SCAM_SIGNAL_ROWS_SQL,
     REFRESH_VAULT_SCAM_SIGNALS_SQL,
     REFRESH_LIKELY_SERVICE_SQL,
   ])
@@ -107,5 +100,9 @@ test("Emblem scam attribution converges without reset-first writes", () => {
   db.exec(REFRESH_SCAM_SELLERS_SQL);
   db.exec(REFRESH_SHELL_SIGNALS_SQL);
   assert.equal(db.prepare(`SELECT scams FROM emblem_scam_sellers WHERE seller_id=1`).get()?.scams, 1);
+  assert.equal(db.prepare(REFRESH_SCAM_SELLERS_SQL).run().changes, 0);
+  db.exec("DELETE FROM emblem_sales WHERE seller_id=1");
+  assert.equal(db.prepare(REFRESH_SCAM_SELLERS_SQL).run().changes, 1);
+  assert.equal(db.prepare("SELECT scams FROM emblem_scam_sellers WHERE seller_id=1").get()?.scams, 0);
   db.close();
 });

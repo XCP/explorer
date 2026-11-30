@@ -5,7 +5,7 @@ import type { Env } from "#api/env";
 import { read } from "#api/read/router";
 import { describeHttpError } from "#api/http/errors";
 
-test("a graph cache miss serves the last good result only for the same holder limit", async () => {
+test("edge fallback preserves graph limits, quote timestamps, and status readiness", async () => {
   const entries = new Map<string, Response>();
   const saved = Object.getOwnPropertyDescriptor(globalThis, "caches");
   Object.defineProperty(globalThis, "caches", {
@@ -29,9 +29,21 @@ test("a graph cache miss serves the last good result only for the same holder li
     let busy = false;
     const env = {
       CORE_DB: {
-        prepare() {
+        prepare(sql: string) {
           if (busy) throw new Error("D1 DB is overloaded");
-          return { bind: () => ({ all: async () => ({ results: [] }) }) };
+          return {
+            bind: () => ({
+              all: async () => ({ results: [] }),
+              first: async () =>
+                sql.includes("FROM cache")
+                  ? {
+                      body: JSON.stringify({ result: { as_of: 123 } }),
+                      ctype: "application/json",
+                      expires_at: Date.now() / 1000 + 30,
+                    }
+                  : { tip: 10, indexed_block: "10", lag_blocks: 0, synced: 1 },
+            }),
+          };
         },
       },
     } as unknown as Env;
@@ -44,10 +56,18 @@ test("a graph cache miss serves the last good result only for the same holder li
     const get = (query: string) => app.request("https://api.xcp.io/v2/graph/asset/CARD?" + query, {}, env, context);
     const good = await get("limit=4");
     assert.equal(good.status, 200);
+    const route = (path: string) => app.request("https://api.xcp.io" + path, {}, env, context);
+    assert.equal((await route("/v2/status?trace=a")).status, 200);
+    assert.equal((await route("/v2/price/ticker")).status, 200);
     await Promise.all(pending);
     busy = true;
     assert.equal((await get("limit=4&tracking=x")).headers.get("x-cache"), "HIT");
+    assert.equal((await route("/v2/status?trace=b")).headers.get("x-cache"), "HIT");
     for (const url of entries.keys()) if (!new URL(url).searchParams.has("__last_good")) entries.delete(url);
+    assert.equal((await route("/v2/status")).status, 503);
+    const ticker = await route("/v2/price/ticker");
+    assert.equal(ticker.headers.get("x-cache"), "STALE-IF-ERROR");
+    assert.deepEqual(await ticker.json(), { result: { as_of: 123 } });
     const stale = await get("limit=4&tracking=y");
     assert.equal(stale.status, 200);
     assert.equal(stale.headers.get("x-cache"), "STALE-IF-ERROR");
