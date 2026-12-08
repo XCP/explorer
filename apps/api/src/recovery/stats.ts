@@ -18,9 +18,9 @@ export async function refreshRecoveryStats(env: Env, force = false): Promise<{ r
     .run();
   if (!claim.meta.changes) return { refreshed: false };
 
-  // Single LEFT JOIN against distinct stamp txids replaces 4x correlated EXISTS checks per row,
-  // and running sequentially avoids saturating single-threaded D1 with 4 concurrent scans.
-  const stampJoin = `LEFT JOIN (SELECT DISTINCT txid FROM recovery_protected_transactions WHERE protection_kind='stamp') stamp ON stamp.txid=output.txid`;
+  // Direct PK LEFT JOIN against recovery_protected_transactions (txid is PRIMARY KEY)
+  // lets SQLite seek by PK instead of materializing a subquery or running 4x correlated EXISTS per row.
+  const stampJoin = `LEFT JOIN recovery_protected_transactions stamp ON stamp.txid=output.txid AND stamp.protection_kind='stamp'`;
   const summary = await env.RECOVERY_DB.prepare(
     `SELECT COUNT(*) recoverable_outputs,COALESCE(SUM(output.value_sats),0) recoverable_sats,
         SUM(CASE WHEN stamp.txid IS NOT NULL THEN 1 ELSE 0 END) protected_stamp_outputs,

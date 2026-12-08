@@ -95,17 +95,19 @@ export function chosenCollectorCounts(db: D1Database, assetIds: number[]): Promi
   const ids = [...new Set(assetIds)];
   return q<ChosenCountRow>(
     db,
-    `WITH target(asset_id) AS (SELECT CAST(value AS INTEGER) FROM json_each(?)),
+    `WITH target(asset_id) AS MATERIALIZED (SELECT CAST(value AS INTEGER) FROM json_each(?)),
      sender_reach AS (
        SELECT s.asset_id, s.source_id,
               ROW_NUMBER() OVER (PARTITION BY s.asset_id ORDER BY COUNT(DISTINCT s.destination_id) DESC) rn
        FROM sends s JOIN target t ON t.asset_id=s.asset_id
        GROUP BY s.asset_id, s.source_id
+     ), top_sender AS MATERIALIZED (
+       SELECT asset_id, source_id FROM sender_reach WHERE rn=1
      ), acquirers AS (
        SELECT s.asset_id, s.destination_id address_id
        FROM sends s JOIN target t ON t.asset_id=s.asset_id
-       WHERE NOT EXISTS (SELECT 1 FROM sender_reach m
-                          WHERE m.asset_id=s.asset_id AND m.rn=1 AND m.source_id=s.source_id)
+       LEFT JOIN top_sender m ON m.asset_id=s.asset_id AND m.source_id=s.source_id
+       WHERE m.asset_id IS NULL
        UNION
        SELECT dis.asset_id, dis.destination_id FROM dispenses dis JOIN target t ON t.asset_id=dis.asset_id
        UNION

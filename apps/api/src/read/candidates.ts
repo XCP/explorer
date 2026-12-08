@@ -21,8 +21,9 @@ candidates.get("/v2/collections/candidates", (c) =>
     {
       ttl: 86400,
       edge: 300,
-      swr: 86400,
+      swr: 604800,
       staleKey: "collection-candidates:chosen:1",
+      singleFlight: true,
       durableWrite: true,
     },
     async (): Promise<Envelope<CollectionCandidatesPayload>> => {
