@@ -44,14 +44,16 @@ const string = (row: Record<string, unknown>, key: string): string => {
   return row[key];
 };
 
-const number = (row: Record<string, unknown>, key: string, nullable = true): number | null => {
+const number = (row: Record<string, unknown>, key: string, nullable = true, optional = false): number | null => {
   const value = row[key];
+  if (value === undefined && optional) return null;
   if (value === null && nullable) return null;
   if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`XCP DEX market has invalid ${key}`);
   return value;
 };
 
-const integer = (row: Record<string, unknown>, key: string): number => {
+const integer = (row: Record<string, unknown>, key: string, optionalDefault?: number): number => {
+  if (row[key] === undefined && optionalDefault !== undefined) return optionalDefault;
   const value = number(row, key, false);
   if (value === null || !Number.isSafeInteger(value) || value < 0) {
     throw new Error(`XCP DEX market has invalid ${key}`);
@@ -71,16 +73,16 @@ export function parseXcpDexMarket(value: unknown): XcpDexProviderMarket {
     lastTradeAt: number(row, "last_trade_time"),
     lastSide: side,
     priceChange24h: number(row, "price_change_24h"),
-    priceChange7d: number(row, "price_change_7d"),
+    priceChange7d: number(row, "price_change_7d", true, true),
     priceChange30d: number(row, "price_change_30d"),
     volume24h: number(row, "volume_24h"),
-    volume7d: number(row, "volume_7d"),
+    volume7d: number(row, "volume_7d", true, true),
     volume30d: number(row, "volume_30d"),
     baseVolume24h: number(row, "base_volume_24h"),
-    baseVolume7d: number(row, "base_volume_7d"),
+    baseVolume7d: number(row, "base_volume_7d", true, true),
     baseVolume30d: number(row, "base_volume_30d"),
     trades24h: integer(row, "trade_count_24h"),
-    trades7d: integer(row, "trade_count_7d"),
+    trades7d: integer(row, "trade_count_7d", 0),
     trades30d: integer(row, "trade_count_30d"),
     openOrders: integer(row, "open_orders"),
     bestBid: number(row, "best_bid"),
@@ -91,7 +93,8 @@ export function parseXcpDexMarket(value: unknown): XcpDexProviderMarket {
 
 async function fetchPair(fetcher: Fetcher, baseAsset: string, quoteAsset: string) {
   const pair = `${encodeURIComponent(baseAsset)}_${encodeURIComponent(quoteAsset)}`;
-  const response = await fetcher.fetch(`https://xcpdex-api/pair/${pair}`);
+  // Use the real zone host so xcpdex-api's caches.default stores service-binding reads.
+  const response = await fetcher.fetch(`https://api.xcpdex.com/pair/${pair}`);
   if (!response.ok) {
     await discard(response);
     throw new XcpDexRequestError(response.status);

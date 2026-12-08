@@ -52,6 +52,15 @@ test("XCP DEX market parser maps a validated provider response", () => {
   });
 });
 
+test("XCP DEX market parser accepts responses without retired 7d window columns", () => {
+  const { price_change_7d: _p, volume_7d: _v, base_volume_7d: _bv, trade_count_7d: _t, ...without7d } = valid;
+  const parsed = parseXcpDexMarket(without7d);
+  assert.equal(parsed.priceChange7d, null);
+  assert.equal(parsed.volume7d, null);
+  assert.equal(parsed.baseVolume7d, null);
+  assert.equal(parsed.trades7d, 0);
+});
+
 test("XCP DEX market parser rejects provider drift in consumed fields", () => {
   assert.throws(() => parseXcpDexMarket([]), /must be an object/);
   assert.throws(() => parseXcpDexMarket({ ...valid, last_price: "0.0022" }), /last_price/);

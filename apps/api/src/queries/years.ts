@@ -74,6 +74,83 @@ export function yearAssetLedger(db: D1Database) {
   );
 }
 
+/** Single-year bounded variants so refreshing the active partial year never re-scans 2014..prior. */
+export function singleYearActivity(db: D1Database, start: number, end: number) {
+  return one<{ transactions: number; actors: number }>(
+    db,
+    `SELECT COUNT(*) transactions, COUNT(DISTINCT source_id) actors
+     FROM transactions WHERE block_time>=?1 AND block_time<?2`,
+    start,
+    end,
+  );
+}
+
+export function singleYearNewcomers(db: D1Database, start: number, end: number) {
+  return one<{ newcomers: number }>(
+    db,
+    `SELECT COUNT(*) newcomers FROM (
+       SELECT DISTINCT tx.source_id
+       FROM transactions tx
+       WHERE tx.block_time>=?1 AND tx.block_time<?2
+         AND NOT EXISTS (
+           SELECT 1 FROM transactions prior
+           WHERE prior.source_id=tx.source_id AND prior.block_time<?1
+         )
+     )`,
+    start,
+    end,
+  );
+}
+
+export function singleYearAssets(db: D1Database, start: number, end: number) {
+  return one<{ new_assets: number; issuers: number; subassets: number }>(
+    db,
+    `SELECT COUNT(*) new_assets, COUNT(DISTINCT issuer_id) issuers,
+       COALESCE(SUM(asset_longname IS NOT NULL), 0) subassets
+     FROM assets WHERE first_issuance_block_time>=?1 AND first_issuance_block_time<?2`,
+    start,
+    end,
+  );
+}
+
+export function singleYearRawDex(db: D1Database, start: number, end: number) {
+  return one<{ fills: number; usd: number }>(
+    db,
+    `SELECT COUNT(*) fills, ROUND(COALESCE(SUM(trade.usd_value), 0)) usd
+     FROM trades trade WHERE trade.venue='dex' AND trade.block_time>=?1 AND trade.block_time<?2
+       AND ${realTrade("trade")}`,
+    start,
+    end,
+  );
+}
+
+export function singleYearClean(db: D1Database, start: number, end: number) {
+  return one<{ fills: number; usd: number }>(
+    db,
+    `SELECT COUNT(*) fills, ROUND(COALESCE(SUM(trade.usd_value), 0)) usd
+     FROM trades trade LEFT JOIN asset_signals signal ON signal.asset_id=trade.asset_id
+     WHERE trade.block_time>=?1 AND trade.block_time<?2 AND COALESCE(signal.low_quality, 0)=0
+       AND ${realTrade("trade")}`,
+    start,
+    end,
+  );
+}
+
+export function singleYearOhlc(db: D1Database, currency: "XCP" | "BTC", year: number) {
+  return one<{ open: number; close: number; high: number; low: number }>(
+    db,
+    `SELECT
+       (SELECT usd FROM prices p2 WHERE p2.currency=?1 AND p2.day>=?2 AND p2.day<=?3 ORDER BY p2.day LIMIT 1) open,
+       (SELECT usd FROM prices p3 WHERE p3.currency=?1 AND p3.day>=?2 AND p3.day<=?3 ORDER BY p3.day DESC LIMIT 1) close,
+       MAX(price.usd) high, MIN(price.usd) low
+     FROM prices price WHERE price.currency=?1 AND price.day>=?2 AND price.day<=?3
+     HAVING COUNT(*) > 0`,
+    currency,
+    `${year}-01-01`,
+    `${year}-12-31`,
+  );
+}
+
 export function yearRawDexLedger(db: D1Database) {
   return q<{ y: string; fills: number; usd: number }>(
     db,
