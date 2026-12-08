@@ -23,14 +23,18 @@
  *          value moved. The retired SQL form of these passes billed ~200M D1 row writes per rebuild; the
  *          in-memory form bills the changed rows.
  */
+import { advanceDirtyGraph, startDirtyGraph } from "#api/indexer/graph-dirty";
+import { measureGraphRefresh } from "#api/indexer/graph-usage";
 import type { Env } from "#api/env";
 import { q } from "#api/db";
+import { claimCoreMaintenance, setCoreStateStatement } from "#api/indexer/core-state";
 import {
   K,
   DISTRUST_SLOT,
-  seedSubset,
   ENTITY_IDENTITY_STATEMENTS,
-  entityEdgeStatements,
+  seedSubset,
+  entityEdgeSteps,
+  type GraphEdgeStep,
   entitySeedInsertStatement,
   buildDenseGraph,
   computeGraphScores,
@@ -217,7 +221,12 @@ const SIGNAL_PAGE = 50_000;
 const UPDATE_ROWS = 30; // 90 bound parameters per statement, under D1's 100-bind cap
 const UPDATE_STATEMENTS_PER_BATCH = 40;
 
-async function readEdges(env: Env, generation: number): Promise<GraphEdgeArrays> {
+async function readEdges(env: Env, generation: number, revision?: number): Promise<GraphEdgeArrays> {
+  const weight =
+    revision === undefined
+      ? "weight"
+      : "CASE WHEN revision<=?4 AND revision<>COALESCE((SELECT CAST(value AS INTEGER) FROM core_state WHERE key='graph_abandoned_revision'),-1) THEN next_weight ELSE weight END";
+  // Tombstones can over-allocate the typed arrays slightly. edgeCount is the number of visible edges.
   const total =
     Number(
       (
@@ -237,12 +246,13 @@ async function readEdges(env: Env, generation: number): Promise<GraphEdgeArrays>
   for (;;) {
     const page = await q<{ s: number; d: number; w: number }>(
       env.CORE_DB,
-      `SELECT source_entity_id s,destination_entity_id d,weight w FROM graph_edges
-       WHERE generation=?1 AND (source_entity_id>?2 OR (source_entity_id=?2 AND destination_entity_id>?3))
+      `SELECT source_entity_id s,destination_entity_id d,${weight} w FROM graph_edges
+       WHERE generation=?1 AND (source_entity_id,destination_entity_id)>(?2,?3) AND (${weight})>0
        ORDER BY source_entity_id,destination_entity_id LIMIT ${EDGE_PAGE}`,
       generation,
       lastSource,
       lastDestination,
+      ...(revision === undefined ? [] : [revision]),
     );
     for (const row of page) {
       if (edges.edgeCount >= total) break; // a concurrent insert grew the table mid-read; the extra edge waits a week
@@ -337,7 +347,7 @@ interface ScoreSummary {
   assetUpdates: number;
 }
 
-async function runScorePass(env: Env, generation: number): Promise<ScoreSummary> {
+async function runScorePass(env: Env, generation: number, revision?: number): Promise<ScoreSummary> {
   await stageSeeds(env, generation);
   const seeds: GraphSeed[] = (
     await q<{ entity_id: number; slot: number; score: number }>(
@@ -349,7 +359,7 @@ async function runScorePass(env: Env, generation: number): Promise<ScoreSummary>
   const maxEntityId =
     Number((await env.CORE_DB.prepare(`SELECT MAX(entity_id) m FROM entity_dictionary`).first<{ m: number }>())?.m) ||
     0;
-  const edges = await readEdges(env, generation);
+  const edges = await readEdges(env, generation, revision);
   const graph = buildDenseGraph(edges, maxEntityId);
   const { trust, distrust } = computeGraphScores(graph, edges, seeds);
 
@@ -363,6 +373,7 @@ async function runScorePass(env: Env, generation: number): Promise<ScoreSummary>
         ["graph_cut_asset_trust", asset.trustCut],
         ["graph_cut_asset_distrust", asset.distrustCut],
         ["graph_generation", generation],
+        ...(revision === undefined ? [] : [["graph_edge_revision", revision]]),
       ] as Array<[string, number]>
     ).map(([key, value]) =>
       env.CORE_DB.prepare(
@@ -381,29 +392,108 @@ async function runScorePass(env: Env, generation: number): Promise<ScoreSummary>
 // ---------------------------------------------------------------------------------------------------
 // The edge build op list (bounded units advanced per tick) and the phase driver.
 // ---------------------------------------------------------------------------------------------------
-function buildOps(generation: number, bipartite: boolean): { name: string; exec: (env: Env) => Promise<void> }[] {
-  const runSql = (sql: string) => async (env: Env) => {
-    await env.CORE_DB.prepare(sql).run();
-  };
-  const ops: { name: string; exec: (env: Env) => Promise<void> }[] = [
-    {
-      name: "reset",
-      exec: async (env) => {
-        // Keep the ACTIVE published generation readable while this one builds; clean everything older,
-        // plus this generation's own rows so a resumed build stays idempotent.
-        const active = int(await getState(env.CORE_DB, "graph_generation"), 0);
-        for (const table of ["graph_seed", "graph_edges"]) {
-          await env.CORE_DB.prepare(`DELETE FROM ${table} WHERE generation<>? AND generation<>?`)
-            .bind(generation, active)
-            .run();
-          await env.CORE_DB.prepare(`DELETE FROM ${table} WHERE generation=?`).bind(generation).run();
-        }
-      },
-    },
+const K_IDENTITY_CURSOR = "graph_identity_cursor";
+const K_EDGE_CURSOR = "graph_edge_cursor";
+const EDGE_WRITE_PAGE = 1000;
+const IDENTITY_PAGE = 10_000;
+
+async function advanceGraphIdentity(db: D1Database, kind: "asset" | "address", step: number) {
+  const key = `${kind}_id`;
+  const table = `${kind}_dictionary`;
+  const cursor = await getState(db, K_IDENTITY_CURSOR);
+  const from = cursor ? `WHERE ${key}>?` : "";
+  const start = cursor ? [Number(cursor)] : [];
+  const page = await db
+    .prepare(`SELECT MAX(id) last,COUNT(*) n FROM (SELECT ${key} id FROM ${table} ${from} ORDER BY ${key} LIMIT ?)`)
+    .bind(...start, IDENTITY_PAGE)
+    .first<{ last: number | null; n: number }>();
+  if (!page) throw new Error("Missing graph identity page boundary");
+  const done = page.n < IDENTITY_PAGE;
+  const statements = [];
+  if (page.last !== null) {
+    const range = cursor ? `${key}>? AND ${key}<=?` : `${key}<=?`;
+    statements.push(
+      db.prepare(`${ENTITY_IDENTITY_STATEMENTS[kind === "address" ? 0 : 1]} WHERE ${range}`).bind(...start, page.last),
+    );
+  }
+  statements.push(setCoreStateStatement(db, K_IDENTITY_CURSOR, done ? "" : String(page.last)));
+  if (done) statements.push(setCoreStateStatement(db, K_BUILD, step + 1));
+  await db.batch(statements);
+  return done;
+}
+
+/** Select the same indexed input page twice inside one transaction. The second selection only reads keys.
+ * Edge writes never change the paging keys, including when normalizing graph_edges in place. */
+async function advanceGraphEdge(db: D1Database, edge: GraphEdgeStep, step: number): Promise<void> {
+  const saved = await getState(db, K_EDGE_CURSOR);
+  const cursor: unknown = saved ? JSON.parse(saved) : [];
+  if (
+    !Array.isArray(cursor) ||
+    (cursor.length !== 0 && cursor.length !== edge.keys.length) ||
+    !cursor.every(Number.isSafeInteger)
+  )
+    throw new Error("Invalid graph edge page cursor");
+  const keys = edge.keys.join(",");
+  // Keeping the original lower bound on later pages makes SQLite rescan every earlier block.
+  let after = edge.start === undefined ? "" : `AND ${edge.keys[0]}>${edge.start}`;
+  if (cursor.length) after = `AND (${keys})>(${cursor.map(() => "?").join(",")})`;
+  const page = `FROM ${edge.table} WHERE ${edge.scope} ${after} ORDER BY ${keys} LIMIT ${EDGE_WRITE_PAGE}`;
+  const descending = edge.keys.map((key) => key + " DESC").join(",");
+  await db.batch([
+    db.prepare(`WITH graph_input AS MATERIALIZED (SELECT * ${page}) ${edge.sql}`).bind(...cursor),
+    db
+      .prepare(
+        `INSERT INTO core_state(key,value)
+      VALUES (?,COALESCE((SELECT CASE WHEN COUNT(*) OVER ()=${EDGE_WRITE_PAGE} THEN json_array(${keys}) ELSE '' END
+                          FROM (SELECT ${keys} ${page}) ORDER BY ${descending} LIMIT 1),''))
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+      )
+      .bind(K_EDGE_CURSOR, ...cursor),
+    db
+      .prepare("UPDATE core_state SET value=? WHERE key=? AND (SELECT value FROM core_state WHERE key=?)=''")
+      .bind(String(step + 1), K_BUILD, K_EDGE_CURSOR),
+  ]);
+}
+
+/** Seek an obsolete generation without scanning the published graph. Keep step zero until cleanup finishes. */
+async function clearOldGraphPage(db: D1Database, active: number): Promise<boolean> {
+  for (const [table, keys] of [
+    ["graph_seed", "generation,entity_id,slot"],
+    ["graph_edges", "generation,source_entity_id,destination_entity_id"],
+  ]) {
+    const row = await db
+      .prepare(
+        `SELECT COALESCE(
+      (SELECT generation FROM ${table} WHERE generation<? LIMIT 1),
+      (SELECT generation FROM ${table} WHERE generation>? LIMIT 1)) AS stale`,
+      )
+      .bind(active, active)
+      .first<{ stale: number | null }>();
+    if (row && row.stale !== null) {
+      await db
+        .prepare(
+          `DELETE FROM ${table} WHERE (${keys}) IN
+        (SELECT ${keys} FROM ${table} WHERE generation=? LIMIT ${EDGE_WRITE_PAGE})`,
+        )
+        .bind(row.stale)
+        .run();
+      return false;
+    }
+  }
+  await setState(db, K_BUILD, 1);
+  return true;
+}
+
+function buildOps(generation: number, active: number, bipartite: boolean) {
+  if (generation === active) throw new Error("Cannot rebuild the published graph generation");
+  return [
+    { name: "reset" },
+    ...(["address", "asset"] as const).map((kind, i) => ({ name: `identity_${i}`, kind })),
+    ...entityEdgeSteps(generation, bipartite).map((edge, i) => ({
+      name: `edges_${i}`,
+      edge,
+    })),
   ];
-  ENTITY_IDENTITY_STATEMENTS.forEach((sql, i) => ops.push({ name: `identity_${i}`, exec: runSql(sql) }));
-  entityEdgeStatements(generation, bipartite).forEach((sql, i) => ops.push({ name: `edges_${i}`, exec: runSql(sql) }));
-  return ops;
 }
 
 export interface GraphBuildProgress {
@@ -422,14 +512,57 @@ export async function buildGraphTrust(
   env: Env,
   opts: { work?: number; reset?: boolean; bipartite?: boolean } = {},
 ): Promise<GraphBuildProgress> {
+  const now = Math.floor(Date.now() / 1000);
+  if ((await getState(env.CORE_DB, "graph_refresh_paused")) === "1") return { phase: "paused", done: false };
+  const leaseKey = "graph_job_retry_after";
+  // A timed-out invocation cannot keep replaying its most expensive statement every two minutes.
+  if (!(await claimCoreMaintenance(env.CORE_DB, leaseKey, now, 21600))) {
+    return { phase: (await getState(env.CORE_DB, K_PHASE)) || "done", done: false, note: "graph job cooling down" };
+  }
+  let result;
+  try {
+    result = await advanceGraph(env, opts);
+  } catch (error) {
+    // The step cursor and its mutations are atomic. A transient resource-limit rejection can retry
+    // after the database cools down. Ambiguous failures retain the longer crash lease.
+    if (error instanceof Error && error.message.includes("overloaded")) {
+      await setState(env.CORE_DB, leaseKey, Math.floor(Date.now() / 1000) + 600);
+    }
+    throw error;
+  }
+  await setState(env.CORE_DB, leaseKey, 0);
+  return result;
+}
+
+async function advanceGraph(
+  env: Env,
+  opts: { work?: number; reset?: boolean; bipartite?: boolean },
+): Promise<GraphBuildProgress> {
   const work = Math.max(1, Math.min(40, opts.work ?? DEFAULT_WORK));
-  if (opts.reset) {
-    const active = int(await getState(env.CORE_DB, "graph_generation"), 0);
-    await setState(env.CORE_DB, K_GENERATION, active + 1);
-    await setState(env.CORE_DB, K_PHASE, "build");
-    await setState(env.CORE_DB, K_BUILD, "0");
-    // captured at reset so every resumed call constructs the same deterministic op list
-    await setState(env.CORE_DB, "graph_bipartite", opts.bipartite ? "1" : "0");
+  const db = env.CORE_DB;
+  const active = int(await getState(db, "graph_generation"), 0);
+  const differential = active > 0 && (await getState(db, "graph_differential_enabled")) === "1";
+  const currentPhase = await getState(db, K_PHASE);
+  const scoringFrozenEpoch = currentPhase === "score" && (await getState(db, "graph_processing_epoch"));
+  if (differential && !scoringFrozenEpoch && (opts.reset || currentPhase === "build" || currentPhase === "diff")) {
+    if (currentPhase !== "diff" || !(await getState(db, "graph_processing_epoch"))) {
+      await startDirtyGraph(db, opts.bipartite);
+    }
+    return advanceDirtyGraph(db);
+  }
+  const legacyBuild = (await getState(db, K_PHASE)) === "build" && !(await getState(db, "graph_atomic_build"));
+  if (opts.reset || legacyBuild) {
+    // Legacy cursors could lag committed additive writes. Rebuild only the unpublished generation.
+    const bipartite = opts.reset ? opts.bipartite : (await getState(db, "graph_bipartite")) === "1";
+    await db.batch([
+      setCoreStateStatement(db, K_GENERATION, active + 1),
+      setCoreStateStatement(db, K_PHASE, "build"),
+      setCoreStateStatement(db, K_BUILD, 0),
+      setCoreStateStatement(db, K_IDENTITY_CURSOR, ""),
+      setCoreStateStatement(db, K_EDGE_CURSOR, ""),
+      setCoreStateStatement(db, "graph_bipartite", bipartite ? 1 : 0),
+      setCoreStateStatement(db, "graph_atomic_build", 1),
+    ]);
   }
   const generation = int(await getState(env.CORE_DB, K_GENERATION), 1);
   const bipartite = (await getState(env.CORE_DB, "graph_bipartite")) === "1";
@@ -437,18 +570,30 @@ export async function buildGraphTrust(
   if (!["build", "score", "done"].includes(phase)) phase = "done";
 
   if (phase === "build") {
-    const ops = buildOps(generation, bipartite);
+    const ops = buildOps(generation, active, bipartite);
     let i = int(await getState(env.CORE_DB, K_BUILD), 0);
-    if (i < 0 || i > ops.length) i = 0;
+    if (i < 0 || i > ops.length) throw new Error("Invalid graph build cursor");
     const ran: string[] = [];
-    for (let n = 0; n < work && i < ops.length; n++, i++) {
-      await ops[i].exec(env);
-      ran.push(ops[i].name);
+    for (let n = 0; n < work && i < ops.length; n++) {
+      const op = ops[i];
+      ran.push(op.name);
+      if ("kind" in op) {
+        if (await advanceGraphIdentity(db, op.kind, i)) i++;
+      } else if ("edge" in op) {
+        await advanceGraphEdge(db, op.edge, i);
+        i = int(await getState(db, K_BUILD), i);
+        break;
+      } else {
+        if (await clearOldGraphPage(db, active)) i++;
+        break;
+      }
     }
-    await setState(env.CORE_DB, K_BUILD, String(i));
+
     if (i >= ops.length) {
-      await setState(env.CORE_DB, K_EDGES_BLOCK, String(await graphTip(env)));
-      await setState(env.CORE_DB, K_PHASE, "score");
+      await db.batch([
+        setCoreStateStatement(db, K_EDGES_BLOCK, await graphTip(env)),
+        setCoreStateStatement(db, K_PHASE, "score"),
+      ]);
       return { phase: "build", done: false, build: { at: i, of: ops.length, ran }, note: "build complete -> score" };
     }
     return { phase: "build", done: false, build: { at: i, of: ops.length, ran } };
@@ -461,9 +606,20 @@ export async function buildGraphTrust(
     if (now - lease < SCORE_LEASE_SECONDS) return { phase: "score", done: false, note: "score pass in progress" };
     await setState(env.CORE_DB, K_SCORE_LEASE, now);
     try {
-      const score = await runScorePass(env, generation);
-      await setState(env.CORE_DB, K_PHASE, "done");
-      await setState(env.CORE_DB, K_SCORED_BLOCK, String(await graphTip(env)));
+      const targetRevision = int(await getState(db, "graph_diff_revision"), 0);
+      const publishedRevision = int(await getState(db, "graph_edge_revision"), 0);
+      const score = await runScorePass(env, generation, differential ? targetRevision || publishedRevision : undefined);
+      await db.batch([
+        ...(targetRevision
+          ? [
+              setCoreStateStatement(db, K_EDGES_BLOCK, int(await getState(db, "graph_diff_tip"), 0)),
+              setCoreStateStatement(db, "graph_diff_revision", 0),
+              db.prepare("DELETE FROM core_state WHERE key='graph_processing_epoch'"),
+            ]
+          : []),
+        setCoreStateStatement(db, K_SCORED_BLOCK, await graphTip(env)),
+        setCoreStateStatement(db, K_PHASE, "done"),
+      ]);
       return { phase: "score", done: true, score, note: "scores published to signals" };
     } finally {
       await setState(env.CORE_DB, K_SCORE_LEASE, 0);
@@ -478,9 +634,15 @@ export async function buildGraphTrust(
  * every ~8 weeks the edge topology itself rebuilds (bounded ops trickled a few per tick), then scores.
  */
 export async function maybeBuildGraph(env: Env): Promise<GraphBuildProgress | { skipped: string }> {
-  const phase = (await getState(env.CORE_DB, K_PHASE)) || "done";
+  const phaseResult = await env.CORE_DB.prepare(
+    "SELECT CASE WHEN (SELECT value FROM core_state WHERE key='graph_refresh_paused')='1' THEN 'paused' ELSE (SELECT value FROM core_state WHERE key=?) END value",
+  )
+    .bind(K_PHASE)
+    .all<{ value: string }>();
+  const phase = phaseResult.results[0]?.value || "done";
+  if (phase === "paused") return { skipped: "graph refresh paused" };
+  if (phase === "diff" || phase === "score") return measureGraphRefresh(env, phase, phaseResult.meta, buildGraphTrust);
   if (phase === "build") return await buildGraphTrust(env, { work: 4 });
-  if (phase === "score") return await buildGraphTrust(env, {});
   const tip = await graphTip(env);
   const edgesBuilt = int(await getState(env.CORE_DB, K_EDGES_BLOCK), 0);
   const scored = int(await getState(env.CORE_DB, K_SCORED_BLOCK), 0);

@@ -1,6 +1,6 @@
 /** Emblem empty-shell and high-supply dump attribution, derived entirely from canonical relations. */
 import type { Env } from "#api/env";
-import { getCoreStateInt, setCoreState } from "#api/indexer/core-state";
+import { claimCoreMaintenance, getCoreStateInt, setCoreStateStatement } from "#api/indexer/core-state";
 
 const HEAVY_DAILY = 144;
 const HIGH_SUPPLY_DUMP = 1_000_000;
@@ -14,7 +14,7 @@ export const REFRESH_VAULT_FLAGS_SQL = `UPDATE address_signals AS signal
   WHERE signal.is_emblem_vault IS NOT
     EXISTS(SELECT 1 FROM emblem_vaults vault WHERE vault.btc_address_id=signal.address_id)`;
 
-const VAULT_SCAM_CTE = `WITH attribution AS (
+const VAULT_SCAM_CTE = `WITH attribution AS MATERIALIZED (
   SELECT cracker_id,COUNT(*) scams FROM (
     SELECT DISTINCT vault.cracker_address_id cracker_id,vault.contract_id,vault.token_id
     FROM emblem_vaults vault
@@ -26,14 +26,19 @@ const VAULT_SCAM_CTE = `WITH attribution AS (
   ) GROUP BY cracker_id
 )`;
 
-export const ENSURE_VAULT_SCAM_SIGNAL_ROWS_SQL = `${VAULT_SCAM_CTE}
-  INSERT OR IGNORE INTO address_signals(address_id) SELECT cracker_id FROM attribution`;
+// Compute one canonical set per attribute. Include previously marked addresses
+// that have disappeared, so removals and reorgs clear stale signals too.
+function attributionUpdate(cte: string, id: string, column: string) {
+  return `${cte}
+    INSERT INTO address_signals(address_id,${column})
+      SELECT ${id},scams FROM attribution
+      UNION ALL SELECT address_id,0 FROM address_signals WHERE ${column}<>0
+        AND address_id NOT IN (SELECT ${id} FROM attribution)
+    ON CONFLICT(address_id) DO UPDATE SET ${column}=excluded.${column}
+      WHERE ${column} IS NOT excluded.${column}`;
+}
 
-export const REFRESH_VAULT_SCAM_SIGNALS_SQL = `${VAULT_SCAM_CTE}
-  UPDATE address_signals AS signal SET vault_scams=COALESCE(
-    (SELECT scams FROM attribution WHERE cracker_id=signal.address_id),0)
-  WHERE signal.vault_scams IS NOT COALESCE(
-    (SELECT scams FROM attribution WHERE cracker_id=signal.address_id),0)`;
+export const REFRESH_VAULT_SCAM_SIGNALS_SQL = attributionUpdate(VAULT_SCAM_CTE, "cracker_id", "vault_scams");
 
 // Legacy compatibility only. A large inbound-peer count is an activity shape, not an
 // address identity: it can describe an exchange, collector, trader, distributor, or sink.
@@ -51,45 +56,38 @@ WHERE vault.is_scam_shell IS NOT CASE WHEN
     WHERE real.vault_kind='single' AND real.contents_asset_id=vault.claimed_asset_id)
   THEN 1 ELSE 0 END`;
 
-export const REFRESH_SCAM_SELLERS_SQL = `INSERT INTO emblem_scam_sellers(seller_id,scams)
-  SELECT sale.seller_id,COUNT(DISTINCT vault.contract_id || ':' || vault.token_id)
-  FROM emblem_sales sale JOIN emblem_vaults vault
-    ON vault.token_id=sale.token_id AND vault.contract_id=sale.contract_id
+// Enumerate shell sales once using the vault and token keys. A correlated scan
+// of the sale history for each formerly active seller blocked the primary.
+export const REFRESH_SCAM_SELLERS_SQL = `WITH counts AS MATERIALIZED (
+  SELECT sale.seller_id,COUNT(DISTINCT vault.contract_id || ':' || vault.token_id) scams
+  FROM emblem_vaults vault CROSS JOIN emblem_sales sale
+    ON sale.contract_id=vault.contract_id AND sale.token_id=vault.token_id
   WHERE vault.is_scam_shell=1 AND sale.seller_id IS NOT NULL GROUP BY sale.seller_id
-  ON CONFLICT(seller_id) DO UPDATE SET scams=excluded.scams`;
-
-export const CLEAR_STALE_SCAM_SELLERS_SQL = `UPDATE emblem_scam_sellers AS seller SET scams=0
-  WHERE scams<>0 AND NOT EXISTS(
-    SELECT 1 FROM emblem_sales sale JOIN emblem_vaults vault
-      ON vault.token_id=sale.token_id AND vault.contract_id=sale.contract_id
-    WHERE vault.is_scam_shell=1 AND sale.seller_id=seller.seller_id)`;
+)
+INSERT INTO emblem_scam_sellers(seller_id,scams)
+  SELECT seller_id,scams FROM counts
+  UNION ALL SELECT seller_id,0 FROM emblem_scam_sellers
+    WHERE scams<>0 AND seller_id NOT IN (SELECT seller_id FROM counts)
+  ON CONFLICT(seller_id) DO UPDATE SET scams=excluded.scams WHERE scams IS NOT excluded.scams`;
 
 const ATTRIBUTION_CTE = `WITH edges AS (
     SELECT seller.seller_id,seller.scams,send.source_address_id funder_id,
       COUNT(DISTINCT vault.btc_address_id) funded_vaults
-    FROM emblem_scam_sellers seller
-    JOIN emblem_sales sale ON sale.seller_id=seller.seller_id
-    JOIN emblem_vaults vault ON vault.token_id=sale.token_id AND vault.contract_id=sale.contract_id
-      AND vault.vault_kind='single' AND vault.btc_address_id IS NOT NULL
-    JOIN sends send ON send.destination_address_id=vault.btc_address_id
+    FROM emblem_vaults vault
+    CROSS JOIN emblem_sales sale ON vault.token_id=sale.token_id AND vault.contract_id=sale.contract_id
+    CROSS JOIN emblem_scam_sellers seller ON seller.seller_id=sale.seller_id AND seller.scams>0
+    CROSS JOIN sends send INDEXED BY idx_sends_destination_address ON send.destination_address_id=vault.btc_address_id
     JOIN asset_dictionary asset ON asset.asset_id=send.asset_id AND asset.asset<>'XCP'
-    WHERE seller.scams>0 AND send.source_address_id IS NOT NULL
+    WHERE vault.vault_kind='single' AND vault.btc_address_id IS NOT NULL AND send.source_address_id IS NOT NULL
     GROUP BY seller.seller_id,send.source_address_id
   ), ranked AS (
     SELECT *,ROW_NUMBER() OVER(PARTITION BY seller_id ORDER BY funded_vaults DESC,funder_id) position
     FROM edges
-  ), attribution AS (
+  ), attribution AS MATERIALIZED (
     SELECT funder_id,SUM(scams) scams FROM ranked WHERE position=1 AND funded_vaults>=2 GROUP BY funder_id
   )`;
 
-export const ENSURE_SHELL_SIGNAL_ROWS_SQL = `${ATTRIBUTION_CTE}
-  INSERT OR IGNORE INTO address_signals(address_id) SELECT funder_id FROM attribution`;
-
-export const REFRESH_SHELL_SIGNALS_SQL = `${ATTRIBUTION_CTE}
-  UPDATE address_signals AS signal SET shell_scams=COALESCE(
-    (SELECT attribution.scams FROM attribution WHERE attribution.funder_id=signal.address_id),0)
-  WHERE signal.shell_scams IS NOT COALESCE(
-    (SELECT attribution.scams FROM attribution WHERE attribution.funder_id=signal.address_id),0)`;
+export const REFRESH_SHELL_SIGNALS_SQL = attributionUpdate(ATTRIBUTION_CTE, "funder_id", "shell_scams");
 
 export const CLASSIFY_DUMP_VAULTS_SQL = `UPDATE emblem_vaults AS vault SET is_dump=CASE WHEN
   vault.vault_kind='single' AND COALESCE(vault.contents_qty,1)<=1
@@ -106,22 +104,15 @@ WHERE vault.is_dump IS NOT CASE WHEN
     WHERE sale.token_id=vault.token_id AND sale.contract_id=vault.contract_id)
   THEN 1 ELSE 0 END`;
 
-const DUMP_CTE = `WITH attribution AS (
+const DUMP_CTE = `WITH attribution AS MATERIALIZED (
     SELECT send.source_address_id address_id,COUNT(DISTINCT vault.contract_id || ':' || vault.token_id) scams
-    FROM emblem_vaults vault JOIN sends send
+    FROM emblem_vaults vault CROSS JOIN sends send INDEXED BY idx_sends_destination_address
       ON send.destination_address_id=vault.btc_address_id AND send.asset_id=vault.contents_asset_id
     JOIN asset_dictionary asset ON asset.asset_id=send.asset_id AND asset.asset<>'XCP'
     WHERE vault.is_dump=1 AND send.source_address_id IS NOT NULL GROUP BY send.source_address_id
   )`;
 
-export const ENSURE_DUMP_SIGNAL_ROWS_SQL = `${DUMP_CTE}
-  INSERT OR IGNORE INTO address_signals(address_id) SELECT address_id FROM attribution`;
-
-export const REFRESH_DUMP_SIGNALS_SQL = `${DUMP_CTE}
-  UPDATE address_signals AS signal SET dump_scams=COALESCE(
-    (SELECT attribution.scams FROM attribution WHERE attribution.address_id=signal.address_id),0)
-  WHERE signal.dump_scams IS NOT COALESCE(
-    (SELECT attribution.scams FROM attribution WHERE attribution.address_id=signal.address_id),0)`;
+export const REFRESH_DUMP_SIGNALS_SQL = attributionUpdate(DUMP_CTE, "address_id", "dump_scams");
 
 export async function buildScamAttribution(env: Env, force = false): Promise<Record<string, unknown>> {
   const tip = Number(
@@ -130,22 +121,25 @@ export async function buildScamAttribution(env: Env, force = false): Promise<Rec
   const last = await getCoreStateInt(env.CORE_DB, "scam_attrib_block");
   if (!force && tip - last < HEAVY_DAILY) return { skipped: "not due", tip, last };
 
+  const retryKey = "scam_attrib_retry_after";
+  if (!(await claimCoreMaintenance(env.CORE_DB, retryKey, Math.floor(Date.now() / 1000), 21600)))
+    return { skipped: "attribution cooling down", tip, last };
+
   await env.CORE_DB.batch([
     env.CORE_DB.prepare(ENSURE_VAULT_SIGNAL_ROWS_SQL),
     env.CORE_DB.prepare(REFRESH_VAULT_FLAGS_SQL),
     env.CORE_DB.prepare(CLASSIFY_SCAM_SHELLS_SQL),
     env.CORE_DB.prepare(REFRESH_SCAM_SELLERS_SQL),
-    env.CORE_DB.prepare(CLEAR_STALE_SCAM_SELLERS_SQL),
   ]);
-  await env.CORE_DB.prepare(ENSURE_SHELL_SIGNAL_ROWS_SQL).run();
   await env.CORE_DB.prepare(REFRESH_SHELL_SIGNALS_SQL).run();
   await env.CORE_DB.prepare(CLASSIFY_DUMP_VAULTS_SQL).run();
-  await env.CORE_DB.prepare(ENSURE_DUMP_SIGNAL_ROWS_SQL).run();
   await env.CORE_DB.prepare(REFRESH_DUMP_SIGNALS_SQL).run();
-  await env.CORE_DB.prepare(ENSURE_VAULT_SCAM_SIGNAL_ROWS_SQL).run();
   await env.CORE_DB.prepare(REFRESH_VAULT_SCAM_SIGNALS_SQL).run();
   await env.CORE_DB.prepare(REFRESH_LIKELY_SERVICE_SQL).run();
-  await setCoreState(env.CORE_DB, "scam_attrib_block", tip);
+  await env.CORE_DB.batch([
+    setCoreStateStatement(env.CORE_DB, "scam_attrib_block", tip),
+    setCoreStateStatement(env.CORE_DB, retryKey, 0),
+  ]);
 
   const summary = await env.CORE_DB.prepare(
     `SELECT
