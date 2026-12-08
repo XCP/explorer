@@ -1,3 +1,4 @@
+import { retryOverloadedRead } from "#api/db";
 import type { Env } from "#api/env";
 
 const DAY = 86_400;
@@ -61,11 +62,13 @@ export async function refreshRecoveryStats(env: Env, force = false): Promise<{ r
   const blockTimes = new Map<number, number>();
   for (let offset = 0; offset < spentHeights.results.length; offset += 100) {
     const heights = spentHeights.results.slice(offset, offset + 100).map((row) => row.spent_height);
-    const { results } = await env.CORE_DB.prepare(
-      `SELECT block_index,block_time FROM blocks WHERE block_index IN (${heights.map(() => "?").join(",")})`,
-    )
-      .bind(...heights)
-      .all<{ block_index: number; block_time: number | null }>();
+    const { results } = await retryOverloadedRead(() =>
+      env.CORE_DB.prepare(
+        `SELECT block_index,block_time FROM blocks WHERE block_index IN (${heights.map(() => "?").join(",")})`,
+      )
+        .bind(...heights)
+        .all<{ block_index: number; block_time: number | null }>(),
+    );
     for (const row of results) if (row.block_time != null) blockTimes.set(row.block_index, row.block_time);
   }
   const recovered = new Map<number, { outputs: number; spending_transactions: number; gross_sats: number }>();
