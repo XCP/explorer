@@ -9,16 +9,16 @@ export function AssetActions({ asset }: { asset: string }) {
       <a
         href={`https://xcpdex.com/${asset}`}
         target="_blank"
-        rel="noopener noreferrer"
+        rel="noopener"
         className="btn2"
         onClick={() => trackEvent("outbound: trade on xcpdex")}
       >
         Trade on xcpdex ↗
       </a>
       <a
-        href={`https://digirare.com/cards/${encodeURIComponent(asset)}`}
+        href={`https://digirare.com/${encodeURIComponent(asset)}`}
         target="_blank"
-        rel="noopener noreferrer"
+        rel="noopener"
         className="btn2 primary"
         onClick={() => trackEvent("outbound: collect on digirare")}
       >

@@ -265,7 +265,7 @@ export function DispenserStorefront({
                   className="txbtn buy"
                   href={`https://xcpdex.com/${d.asset}`}
                   target="_blank"
-                  rel="noopener noreferrer"
+                  rel="noopener"
                 >
                   Buy on xcpdex ↗
                 </a>
@@ -399,7 +399,7 @@ export function FairminterCampaign({ fairminter: f }: { fairminter: FairminterRo
           </div>
           <div className="btns">
             {f.asset && (
-              <a className="txbtn buy" href={`https://xcpdex.com/${f.asset}`} target="_blank" rel="noopener noreferrer">
+              <a className="txbtn buy" href={`https://xcpdex.com/${f.asset}`} target="_blank" rel="noopener">
                 Mint on xcpdex ↗
               </a>
             )}
@@ -605,7 +605,7 @@ export function OrderOffer({
               <a
                 href={`https://xcpdex.com/trade/${v.base}_${v.quote}`}
                 target="_blank"
-                rel="noopener noreferrer"
+                rel="noopener"
                 className="hover:!text-(--color-accent)"
               >
                 {v.base}/{v.quote}

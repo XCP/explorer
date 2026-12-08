@@ -46,7 +46,12 @@ function Column({ heading, links }: { heading: string; links: FooterLink[] }) {
         {links.map(([label, href]) =>
           href.startsWith("http") ? (
             <li key={href}>
-              <a href={href} target="_blank" rel="noopener noreferrer" className={linkClass}>
+              <a
+                href={href}
+                target="_blank"
+                rel={/^https:\/\/(xcpdex\.com|digirare\.com|xcp\.fun|api\.xcp\.io|cdn\.xcp\.io|xcp\.io)(\/|$)/.test(href) ? "noopener" : "noopener noreferrer"}
+                className={linkClass}
+              >
                 {label}&nbsp;↗
               </a>
             </li>
