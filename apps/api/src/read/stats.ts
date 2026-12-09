@@ -13,9 +13,9 @@ import {
 export const stats = router();
 
 /* ---------- home / stats ---------- */
-// Home summary is a singleton lookup; edge stays short so `tip`/`indexed_block` feel live.
+// Home summary is a singleton lookup; keep D1 TTL aligned with /v2/stats so tip/indexed_block stay fresh.
 stats.get("/v2/", async (c) =>
-  cached(c, "home", { ttl: 3600, edge: 120, swr: 86400 }, async () => ({
+  cached(c, "home", { ttl: 300, edge: 120, swr: 1800 }, async () => ({
     result: await coreHomeOverview(c.env.CORE_DB),
   })),
 );
@@ -25,12 +25,12 @@ stats.get("/v2/", async (c) =>
 // consumers never render.
 stats.get("/v2/status", async (c) => J(c, { result: await coreSyncOverview(c.env.CORE_DB) }, 15));
 
+const CACHED_METRIC_DAYS = new Set([7, 30, 90, 365, 1095, 1826, 3653, 5000]);
+
 /* ---------- metrics: daily time-series for charts (cached; GROUP BY day on block_time) ---------- */
 stats.get("/v2/metrics", async (c) => {
   const days = boundedInteger(c.req.query("days"), { defaultValue: 90, min: 7, max: 5000 });
-  // Daily buckets do not justify full-history regrouping every 30 minutes. Six hours keeps today's partial
-  // bucket useful while bounding each low-cardinality days variant to four producers/day.
-  return cached(c, `metrics:v2:${days}`, { ttl: 21600, edge: 300, swr: 86400 }, async () => {
+  const produce = async () => {
     // each series is newest-first daily buckets; map to {t,v} points and reverse to oldest-first for the chart
     const names: MetricName[] = [
       "transactions",
@@ -60,7 +60,13 @@ stats.get("/v2/metrics", async (c) => {
         xcp_burned,
       },
     };
-  });
+  };
+  // Persist only the canonical chart windows in D1 so arbitrary ?days=7..5000 values cannot allocate
+  // thousands of cache rows. Non-standard windows still answer normally via edge cache.
+  if (CACHED_METRIC_DAYS.has(days)) {
+    return cached(c, `metrics:v2:${days}`, { ttl: 21600, edge: 300, swr: 86400, singleFlight: true }, produce);
+  }
+  return J(c, await produce(), 300);
 });
 
 /* ---------- network stats panel: all model counts + lifetime BTC fees / XCP destroyed (cached) ---------- */

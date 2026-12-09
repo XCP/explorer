@@ -5,7 +5,8 @@
  * every SQL statement to queries/tags.ts. Parallel to read/assets.ts's /v2/featured + /v2/reputation/asset-*.
  */
 import type { TagStatsRow, TagDetail } from "@xcp/shared/tags";
-import { router, J, lim, off, cached } from "#api/read/respond";
+import { boundedInteger } from "#api/http/numbers";
+import { router, J, lim, cached } from "#api/read/respond";
 import { rawSqlExpr, CONVICTION_FACTORS, convictionScore } from "#api/reputation/score";
 import { listTagStats, getTagStats, listTagAssetMembers, tagExists, type TagStatsBase } from "#api/queries/tags";
 import {
@@ -22,9 +23,14 @@ export const tags = router();
 const CONV_RAW = rawSqlExpr(CONVICTION_FACTORS, 0);
 
 tags.get("/v2/collections", async (c) =>
-  cached(c, "collections:profiles:v3", { ttl: 86400, edge: 300, swr: 86400 }, async () => ({
-    result: await listCollectionProfiles(c.env.CORE_DB),
-  })),
+  cached(
+    c,
+    "collections:profiles:v3",
+    { ttl: 86400, edge: 300, swr: 86400, singleFlight: true, durableWrite: true },
+    async () => ({
+      result: await listCollectionProfiles(c.env.CORE_DB),
+    }),
+  ),
 );
 
 // The scoped profile still joins every member to signals, ratings, and the full holder set —
@@ -35,9 +41,14 @@ tags.get("/v2/collections", async (c) =>
 tags.get("/v2/collection-profiles/:tag", async (c) => {
   const tag = c.req.param("tag");
   if (!(await collectionProfileExists(c.env.CORE_DB, tag))) return c.json({ error: "Collection not found" }, 404);
-  return cached(c, `collections:profile:v1:${tag}`, { ttl: 21600, edge: 600, swr: 86400 }, async () => ({
-    result: await getCollectionProfile(c.env.CORE_DB, tag),
-  }));
+  return cached(
+    c,
+    `collections:profile:v1:${tag}`,
+    { ttl: 21600, edge: 600, swr: 86400, singleFlight: true },
+    async () => ({
+      result: await getCollectionProfile(c.env.CORE_DB, tag),
+    }),
+  );
 });
 
 // Who HOLDS the collection, by global persona — the H3 persona-mix lens. The classification walks every
@@ -45,9 +56,15 @@ tags.get("/v2/collection-profiles/:tag", async (c) => {
 // 6-hour D1 cache with a day of stale-while-revalidate keeps the page instant without a builder table.
 tags.get("/v2/collection-profiles/:tag/holder-makeup", async (c) => {
   const tag = c.req.param("tag");
-  return cached(c, `collections:holder-makeup:v1:${tag}`, { ttl: 21600, edge: 600, swr: 86400 }, async () => ({
-    result: await collectionHolderMakeup(c.env.CORE_DB, tag),
-  }));
+  if (!(await collectionProfileExists(c.env.CORE_DB, tag))) return c.json({ error: "Collection not found" }, 404);
+  return cached(
+    c,
+    `collections:holder-makeup:v1:${tag}`,
+    { ttl: 21600, edge: 600, swr: 86400, singleFlight: true },
+    async () => ({
+      result: await collectionHolderMakeup(c.env.CORE_DB, tag),
+    }),
+  );
 });
 
 function enrich(r: TagStatsBase): TagStatsRow {
@@ -61,7 +78,7 @@ function enrich(r: TagStatsBase): TagStatsRow {
 // key), so it gets a daily D1 cache aligned with the daily full tag/signal self-heal. D1 Insights measured
 // this population aggregation at ~8.5m rows / 14s; refreshing it hourly recomputed unchanged source data.
 tags.get("/v2/tags", async (c) =>
-  cached(c, "tags:all", { ttl: 86400, edge: 300, swr: 86400 }, async () => ({
+  cached(c, "tags:all", { ttl: 86400, edge: 300, swr: 86400, singleFlight: true, durableWrite: true }, async () => ({
     result: (await listTagStats(c.env.CORE_DB, CONV_RAW)).map(enrich),
   })),
 );
@@ -74,7 +91,7 @@ tags.get("/v2/tags/:tag", async (c) => {
   // Cap 1000: collection pages fetch a whole membership in one page so client-side sorting and the
   // card view operate on the full set, not a 50-row window. Protocol-family tags still paginate.
   const limit = lim(c, 50, 1000),
-    offset = off(c);
+    offset = boundedInteger(c.req.query("offset"), { defaultValue: 0, min: 0, max: 50_000 });
   const produce = async () => {
     const [stats, rows] = await Promise.all([
       getTagStats(c.env.CORE_DB, CONV_RAW, tag),
@@ -88,7 +105,12 @@ tags.get("/v2/tags/:tag", async (c) => {
   // caller create an unbounded D1 cache keyspace. Tags are a small reviewed vocabulary, so these
   // three shapes remain bounded while covering the collection UI and default API pagination.
   if (offset === 0 && (limit === 50 || limit === 100 || limit === 1000)) {
-    return cached(c, `tags:detail:v1:${tag}:${limit}`, { ttl: 21_600, edge: 600, swr: 86_400 }, produce);
+    return cached(
+      c,
+      `tags:detail:v1:${tag}:${limit}`,
+      { ttl: 21_600, edge: 600, swr: 86_400, singleFlight: true },
+      produce,
+    );
   }
   return J(c, await produce(), 300);
 });

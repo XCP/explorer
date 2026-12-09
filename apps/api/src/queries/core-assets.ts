@@ -97,12 +97,28 @@ export function listCoreAssets(db: D1Database, filter: CoreAssetListFilter): Pro
   }
   const upper = query.toUpperCase();
   const lower = query.toLowerCase();
+  // Materialize the bounded page BEFORE running SELECT so the two correlated EXISTS subqueries
+  // (stamp tags + issuances) and address joins execute only on the returned rows, not every match.
   return q<AssetIndexRow>(
     db,
-    `${SELECT} WHERE dictionary.asset>=?1 AND dictionary.asset<?2
-     UNION ${SELECT} WHERE assets.asset_longname>=?3 AND assets.asset_longname<?4
-     UNION ${SELECT} WHERE assets.asset_longname>=?5 AND assets.asset_longname<?6
-     ORDER BY last_issuance_block_index DESC,asset ASC LIMIT ?7 OFFSET ?8`,
+    `WITH matched AS (
+       SELECT assets.asset_id,assets.last_issuance_block_index,dictionary.asset
+         FROM asset_dictionary dictionary JOIN assets ON assets.asset_id=dictionary.asset_id
+        WHERE dictionary.asset>=?1 AND dictionary.asset<?2
+       UNION
+       SELECT assets.asset_id,assets.last_issuance_block_index,dictionary.asset
+         FROM assets JOIN asset_dictionary dictionary ON dictionary.asset_id=assets.asset_id
+        WHERE assets.asset_longname>=?3 AND assets.asset_longname<?4
+       UNION
+       SELECT assets.asset_id,assets.last_issuance_block_index,dictionary.asset
+         FROM assets JOIN asset_dictionary dictionary ON dictionary.asset_id=assets.asset_id
+        WHERE assets.asset_longname>=?5 AND assets.asset_longname<?6
+     ), page AS MATERIALIZED (
+       SELECT asset_id FROM matched
+        ORDER BY last_issuance_block_index DESC,asset ASC LIMIT ?7 OFFSET ?8
+     )
+     ${SELECT} WHERE assets.asset_id IN (SELECT asset_id FROM page)
+     ORDER BY assets.last_issuance_block_index DESC,dictionary.asset ASC`,
     upper,
     nextPrefix(upper),
     query,
@@ -112,6 +128,11 @@ export function listCoreAssets(db: D1Database, filter: CoreAssetListFilter): Pro
     filter.limit,
     filter.offset,
   );
+}
+
+/** Cheap indexed existence probe before allocating a persistent D1 cache key for a per-asset route. */
+export function coreAssetExists(db: D1Database, asset: string): Promise<boolean> {
+  return one<{ found: number }>(db, `SELECT 1 found FROM asset_dictionary WHERE asset=?1 LIMIT 1`, asset).then(Boolean);
 }
 
 export function getCoreAsset(db: D1Database, asset: string): Promise<AssetRow | null> {
@@ -267,6 +288,9 @@ export function coreAssetActivityVenues(
   db: D1Database,
   asset: string,
 ): Promise<{ month: string; orders: number; dispensers: number }[]> {
+  // Split the two-sided order_matches and orders predicates into per-side indexed seeks so SQLite
+  // uses idx_order_matches_forward_asset / backward_asset and idx_orders_give_block / get_block
+  // instead of full-scanning ~566k rows; the inequality guard on the second branch keeps self-pairs counted once.
   return q(
     db,
     `WITH identity AS (SELECT asset_id FROM asset_dictionary WHERE asset=?1)
@@ -274,9 +298,15 @@ export function coreAssetActivityVenues(
        SUM(CASE WHEN kind IN ('dispense','dispenser') THEN n ELSE 0 END) dispensers
      FROM (
        SELECT strftime('%Y-%m',block_time,'unixepoch') month,'match' kind,COUNT(*) n FROM order_matches
-        WHERE forward_asset_id=(SELECT asset_id FROM identity) OR backward_asset_id=(SELECT asset_id FROM identity) GROUP BY 1
+        WHERE forward_asset_id=(SELECT asset_id FROM identity) GROUP BY 1
+       UNION ALL SELECT strftime('%Y-%m',block_time,'unixepoch'),'match',COUNT(*) FROM order_matches
+        WHERE backward_asset_id=(SELECT asset_id FROM identity)
+          AND forward_asset_id<>(SELECT asset_id FROM identity) GROUP BY 1
        UNION ALL SELECT strftime('%Y-%m',block_time,'unixepoch'),'order',COUNT(*) FROM orders
-        WHERE give_asset_id=(SELECT asset_id FROM identity) OR get_asset_id=(SELECT asset_id FROM identity) GROUP BY 1
+        WHERE give_asset_id=(SELECT asset_id FROM identity) GROUP BY 1
+       UNION ALL SELECT strftime('%Y-%m',block_time,'unixepoch'),'order',COUNT(*) FROM orders
+        WHERE get_asset_id=(SELECT asset_id FROM identity)
+          AND give_asset_id<>(SELECT asset_id FROM identity) GROUP BY 1
        UNION ALL SELECT strftime('%Y-%m',block_time,'unixepoch'),'dispense',COUNT(*) FROM dispenses
         WHERE asset_id=(SELECT asset_id FROM identity) GROUP BY 1
        UNION ALL SELECT strftime('%Y-%m',block_time,'unixepoch'),'dispenser',COUNT(*) FROM dispensers
@@ -800,18 +830,34 @@ export function listAssetPoolMatches(
   limit: number,
   offset: number,
 ): Promise<PoolMatchRow[]> {
+  // Seek each side through idx_pool_matches_forward_asset / idx_pool_matches_backward_asset and
+  // join back only the paged rows, matching listAssetOrders.
   return q<PoolMatchRow>(
     db,
-    `SELECT lower(hex(match.tx_hash)) tx_hash,match.block_index,match.block_time,source.address source,
+    `WITH page AS (
+       SELECT event_index FROM (
+         SELECT * FROM (
+           SELECT match.event_index,match.block_index FROM pool_matches match
+            WHERE match.forward_asset_id=(SELECT asset_id FROM asset_dictionary WHERE asset=?1)
+            ORDER BY match.block_index DESC,match.event_index DESC LIMIT ?2+?3
+         )
+         UNION
+         SELECT * FROM (
+           SELECT match.event_index,match.block_index FROM pool_matches match
+            WHERE match.backward_asset_id=(SELECT asset_id FROM asset_dictionary WHERE asset=?1)
+            ORDER BY match.block_index DESC,match.event_index DESC LIMIT ?2+?3
+         )
+       ) ORDER BY block_index DESC,event_index DESC LIMIT ?2 OFFSET ?3
+     )
+     SELECT lower(hex(match.tx_hash)) tx_hash,match.block_index,match.block_time,source.address source,
             match.lp_asset,match.pair,forward.asset forward_asset,match.forward_quantity,
             backward.asset backward_asset,match.backward_quantity
-       FROM pool_matches match
+       FROM page
+       JOIN pool_matches match ON match.event_index=page.event_index
        LEFT JOIN address_dictionary source ON source.address_id=match.source_id
        LEFT JOIN asset_dictionary forward ON forward.asset_id=match.forward_asset_id
        LEFT JOIN asset_dictionary backward ON backward.asset_id=match.backward_asset_id
-      WHERE match.forward_asset_id=(SELECT asset_id FROM asset_dictionary WHERE asset=?1)
-         OR match.backward_asset_id=(SELECT asset_id FROM asset_dictionary WHERE asset=?1)
-      ORDER BY match.block_index DESC,match.event_index DESC LIMIT ?2 OFFSET ?3`,
+      ORDER BY match.block_index DESC,match.event_index DESC`,
     asset,
     limit,
     offset,

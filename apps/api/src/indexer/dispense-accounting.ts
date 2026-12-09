@@ -92,9 +92,32 @@ export async function repairUnaccountedDispenses(db: D1Database): Promise<void> 
     addresses.results.map((row) => row.address),
     assets,
   );
+  const minBlockRow = await db
+    .prepare(`SELECT MIN(block_index) min_block FROM dispenses WHERE tx_index IN (${txs.map(() => "?").join(",")})`)
+    .bind(...txs)
+    .first<{ min_block: number | null }>();
+  const rewindBlock = Math.max(0, Number(minBlockRow?.min_block ?? 1) - 1);
+  const tradeRow = await db
+    .prepare(`SELECT MIN(rowid) min_rowid FROM trades WHERE venue='dispense' AND block_index>=?`)
+    .bind(rewindBlock + 1)
+    .first<{ min_rowid: number | null }>();
+  const rewindUsdRowid = Math.max(0, Number(tradeRow?.min_rowid ?? 1) - 1);
+  // Expire cached entries into SWR instead of deleting the whole cache table, and rewind only
+  // back to the earliest repaired dispense block/rowid instead of rescanning full chain history.
   await db.batch([
-    db.prepare("DELETE FROM cache"),
-    db.prepare(`DELETE FROM core_state WHERE key IN
-      ('dispense_accounting_pending','trades_cur_dispense_payments','prices_synced_blk','usd_cur')`),
+    db.prepare(`UPDATE cache SET expires_at=unixepoch()-1 WHERE expires_at>=unixepoch()`),
+    db.prepare(`DELETE FROM core_state WHERE key='dispense_accounting_pending'`),
+    db
+      .prepare(
+        `INSERT INTO core_state(key,value) VALUES('trades_cur_dispense_payments',?)
+         ON CONFLICT(key) DO UPDATE SET value=CAST(MIN(CAST(core_state.value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT)`,
+      )
+      .bind(String(rewindBlock)),
+    db
+      .prepare(
+        `INSERT INTO core_state(key,value) VALUES('usd_cur',?)
+         ON CONFLICT(key) DO UPDATE SET value=CAST(MIN(CAST(core_state.value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT)`,
+      )
+      .bind(String(rewindUsdRowid)),
   ]);
 }

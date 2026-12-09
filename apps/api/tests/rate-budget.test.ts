@@ -88,17 +88,20 @@ test("uncached bulk pages share a global allowance across clients while browsing
     const rejected = await limitAssetListMiss(c, {
       offset: Number(c.req.query("offset") ?? 0),
       sort: c.req.query("sort"),
+      query: c.req.query("query"),
     });
     return rejected ?? c.text("ok");
   });
   for (const [ip, query, status] of [
     ["192.0.2.10", "?offset=1000", 200],
     ["192.0.2.11", "?sort=supply", 429],
+    ["192.0.2.12", "?query=PE", 429],
     ["192.0.2.11", "?offset=100", 200],
+    ["192.0.2.13", "?query=PEPE", 200],
   ] as const) {
     const response = await api.request("http://test/v2/assets" + query, { headers: { "CF-Connecting-IP": ip } }, env);
     assert.equal(response.status, status);
     if (status === 429) assert.equal(response.headers.get("retry-after"), "12");
   }
-  assert.deepEqual(pools, ["bulk", "bulk", "browse"]);
+  assert.deepEqual(pools, ["bulk", "bulk", "bulk", "browse", "browse"]);
 });

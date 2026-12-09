@@ -17,7 +17,7 @@ class Statement {
 test("collection refresh invalidates only the current derived read caches", async () => {
   const db = new DatabaseSync(":memory:");
   db.exec(`CREATE TABLE cache(key TEXT PRIMARY KEY);
-    INSERT INTO cache VALUES('tags:all'),('collections:profiles:v3'),('collection-candidates:core:2'),('stats:all');`);
+    INSERT INTO cache VALUES('tags:all'),('collections:profiles:v3'),('collection-candidates:chosen:2'),('stats:all');`);
   const binding = { prepare: (sql: string) => new Statement(db, sql) } as unknown as D1Database;
   await invalidateCollectionReads(binding);
   assert.deepEqual(

@@ -95,7 +95,7 @@ export async function runCanonicalMaintenance(env: Env): Promise<boolean> {
   return withCanonicalMaintenanceLease(
     env.CORE_DB,
     async () => {
-      await repairUnaccountedDispenses(env.CORE_DB);
+      await runScheduledJob("repairUnaccountedDispenses", () => repairUnaccountedDispenses(env.CORE_DB));
       await runScheduledJob("backfillBitcoinBlockCounts", () => backfillBitcoinBlockCounts(env));
       await runScheduledJob("reconcileStagedBitcoinFees", () => reconcileStagedBitcoinFees(env));
       await runScheduledJob("reconcileRecentDailyTransactions", () => reconcileRecentDailyTransactions(env.CORE_DB));

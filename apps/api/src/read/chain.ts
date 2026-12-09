@@ -50,24 +50,34 @@ export const chain = router();
 // Population census — the /blocks knowledge page. Registered before /v2/blocks/:n so the literal
 // segment cannot be captured as a block number. Hourly D1 cache: the totals scan is a few seconds.
 chain.get("/v2/blocks/census", (c) =>
-  cached(c, "blocks:census:1", { ttl: 3600, edge: 300, swr: 86400 }, async () => ({
-    result: await blockCensus(c.env.CORE_DB),
-  })),
+  cached(
+    c,
+    "blocks:census:1",
+    { ttl: 3600, edge: 300, swr: 86400, singleFlight: true, durableWrite: true },
+    async () => ({
+      result: await blockCensus(c.env.CORE_DB),
+    }),
+  ),
 );
 
 chain.get("/v2/blocks", async (c) => {
   const l = lim(c),
-    o = off(c);
+    o = boundedInteger(c.req.query("offset"), { defaultValue: 0, min: 0, max: 50_000 });
   const rows = await listBlocks(c.env.CORE_DB, l, o);
   return J(c, { result: rows, next_offset: rows.length === l ? o + l : null }, 15);
 });
+
+const FINALIZED_BLOCK_DEPTH = 24;
+const FINALIZED_BLOCK_EDGE_TTL = 86_400;
 
 chain.get("/v2/blocks/:n", async (c) => {
   const n = boundedInteger(c.req.param("n"), { defaultValue: -1, min: -1 });
   const b = await getBlock(c.env.CORE_DB, n);
   if (!b) return c.json({ error: "Block not found" }, 404);
-  const transactions = await blockTransactions(c.env.CORE_DB, n);
-  return J(c, { result: { ...b, transactions } });
+  const [transactions, tip] = await Promise.all([blockTransactions(c.env.CORE_DB, n), blockTip(c.env.CORE_DB)]);
+  // Blocks deeper than the 24-block reorg horizon are immutable historical records.
+  const ttl = tip > 0 && tip - b.block_index >= FINALIZED_BLOCK_DEPTH ? FINALIZED_BLOCK_EDGE_TTL : 30;
+  return J(c, { result: { ...b, transactions } }, ttl);
 });
 
 /* ---------- transactions ---------- */

@@ -5,6 +5,7 @@
 import type { AssetDetail, AssetActivityMonth, RatingsOverview } from "@xcp/shared/assets";
 import { primaryDatabase } from "#api/db";
 import { fetchExternalMetadata } from "#api/integrations/external-metadata";
+import { boundedInteger } from "#api/http/numbers";
 import { limitAssetListMiss } from "#api/http/rate-budget";
 import { router, J, lim, off, round, cached } from "#api/read/respond";
 import { scoreConviction, convictionScore } from "#api/reputation/score";
@@ -13,6 +14,7 @@ import { assetRating } from "#api/reputation/rating";
 import { featuredAssets, holderMakeup, latestUsdRate } from "#api/queries/assets";
 import {
   assetHolderHistory,
+  coreAssetExists,
   listCoreAssets,
   getCoreAsset,
   coreAssetAccounting,
@@ -64,11 +66,17 @@ assets.get("/v2/ratings", (c) =>
 );
 
 assets.get("/v2/assets", async (c) => {
+  const sort = c.req.query("sort");
+  const limit = lim(c);
+  // Alphabetical browse uses counted page ranges (migration 0101) for O(1) deep seeks;
+  // other sorts and prefix searches scan O(offset), so cap their depth.
+  const offset =
+    sort === "asset" ? off(c) : boundedInteger(c.req.query("offset"), { defaultValue: 0, min: 0, max: 10_000 });
   const filter = {
     query: c.req.query("query"),
-    limit: lim(c),
-    offset: off(c),
-    sort: c.req.query("sort"),
+    limit,
+    offset,
+    sort,
     dir: c.req.query("dir") === "asc" ? "asc" : c.req.query("dir") === "desc" ? "desc" : undefined,
   } as const;
   const rejected = await limitAssetListMiss(c, filter);
@@ -77,7 +85,7 @@ assets.get("/v2/assets", async (c) => {
   // underlying binding because the root router's unconstrained replica can lag new issuances.
   const primary = primaryDatabase(c.env.CORE_DB);
   const rows = await listCoreAssets(primary, filter);
-  return J(c, { result: rows, next_offset: rows.length === lim(c) ? off(c) + lim(c) : null });
+  return J(c, { result: rows, next_offset: rows.length === limit ? offset + limit : null });
 });
 
 // Featured grid — highest-rated assets that actually have art (the has_media tag). Powers a
@@ -255,34 +263,58 @@ assets.get("/v2/assets/:asset", async (c) => {
 // (Exchange/Deposit/Vault/Burn), never a generic bucket. Rows sort by supply share, high→low.
 assets.get("/v2/assets/:asset/holder-makeup", async (c) => {
   const a = c.req.param("asset").toUpperCase();
-  const makeup = await holderMakeup(c.env.CORE_DB, a);
-  const tiers = makeup.tiers.sort((x, y) => y.pct_supply - x.pct_supply);
-  return J(
-    c,
-    {
-      result: {
-        asset: a,
-        holders: makeup.archetypes.holders,
-        tiers,
-        archetypes: {
-          creators: makeup.archetypes.creators,
-          collectors: makeup.archetypes.collectors,
-          whales: makeup.archetypes.whales,
+  if (!(await coreAssetExists(c.env.CORE_DB, a))) {
+    return J(
+      c,
+      {
+        result: {
+          asset: a,
+          holders: 0,
+          tiers: [],
+          archetypes: { creators: 0, collectors: 0, whales: 0 },
+          top_holder_pct: null,
         },
-        top_holder_pct: makeup.top_holder_pct,
       },
+      60,
+    );
+  }
+  return cached(
+    c,
+    `asset:holder-makeup:1:${a}`,
+    { ttl: 21600, edge: 600, swr: 86400, singleFlight: true },
+    async () => {
+      const makeup = await holderMakeup(c.env.CORE_DB, a);
+      const tiers = makeup.tiers.sort((x, y) => y.pct_supply - x.pct_supply);
+      return {
+        result: {
+          asset: a,
+          holders: makeup.archetypes.holders,
+          tiers,
+          archetypes: {
+            creators: makeup.archetypes.creators,
+            collectors: makeup.archetypes.collectors,
+            whales: makeup.archetypes.whales,
+          },
+          top_holder_pct: makeup.top_holder_pct,
+        },
+      };
     },
-    300,
   );
 });
 
 // Holders-over-time (the holders tab header sparkline). Reconstructed from the ledger on demand;
 // six-hour cache absorbs the ~3s worst case and holder bases drift slowly.
-assets.get("/v2/assets/:asset/holder-history", (c) => {
+assets.get("/v2/assets/:asset/holder-history", async (c) => {
   const asset = c.req.param("asset").toUpperCase();
-  return cached(c, `asset:holder-history:1:${asset}`, { ttl: 21600, edge: 600, swr: 86400 }, async () => ({
-    result: await assetHolderHistory(c.env.CORE_DB, asset),
-  }));
+  if (!(await coreAssetExists(c.env.CORE_DB, asset))) return J(c, { result: [] }, 60);
+  return cached(
+    c,
+    `asset:holder-history:1:${asset}`,
+    { ttl: 21600, edge: 600, swr: 86400, singleFlight: true },
+    async () => ({
+      result: await assetHolderHistory(c.env.CORE_DB, asset),
+    }),
+  );
 });
 
 assets.get("/v2/assets/:asset/balances", async (c) => {
@@ -356,24 +388,38 @@ assets.get("/v2/assets/:asset/pool-matches", async (c) => {
 // union reads (kept under D1's term cap) merged by month.
 assets.get("/v2/assets/:asset/activity", async (c) => {
   const a = c.req.param("asset").toUpperCase();
-  // D1 accounts concurrent statements against one request's database CPU budget.
-  // Run these independently indexed aggregates in sequence: in parallel, a busy
-  // venue scan can reset the cheap flow query and the old fallback cached `[]`.
-  const venues = await coreAssetActivityVenues(c.env.CORE_DB, a);
-  const flows = await coreAssetActivityFlows(c.env.CORE_DB, a);
-  const byMonth = new Map<string, AssetActivityMonth>();
-  const row = (m: string) => byMonth.get(m) ?? { month: m, orders: 0, dispensers: 0, sends: 0, supply: 0 };
-  for (const v of venues) byMonth.set(v.month, { ...row(v.month), orders: v.orders, dispensers: v.dispensers });
-  for (const f of flows) byMonth.set(f.month, { ...row(f.month), sends: f.sends, supply: f.supply });
-  const result = [...byMonth.values()].sort((x, y) => x.month.localeCompare(y.month));
-  return J(c, { result }, 300);
+  if (!(await coreAssetExists(c.env.CORE_DB, a))) return J(c, { result: [] }, 60);
+  return cached(c, `asset:activity:1:${a}`, { ttl: 21600, edge: 600, swr: 86400, singleFlight: true }, async () => {
+    // D1 accounts concurrent statements against one request's database CPU budget.
+    // Run these independently indexed aggregates in sequence: in parallel, a busy
+    // venue scan can reset the cheap flow query and the old fallback cached `[]`.
+    const venues = await coreAssetActivityVenues(c.env.CORE_DB, a);
+    const flows = await coreAssetActivityFlows(c.env.CORE_DB, a);
+    const byMonth = new Map<string, AssetActivityMonth>();
+    const row = (m: string) => byMonth.get(m) ?? { month: m, orders: 0, dispensers: 0, sends: 0, supply: 0 };
+    for (const v of venues) byMonth.set(v.month, { ...row(v.month), orders: v.orders, dispensers: v.dispensers });
+    for (const f of flows) byMonth.set(f.month, { ...row(f.month), sends: f.sends, supply: f.supply });
+    const result = [...byMonth.values()].sort((x, y) => x.month.localeCompare(y.month));
+    return { result };
+  });
 });
 
 // Most active users of the asset — addresses ranked by lifetime credits + debits (how much they've USED it,
 // not their balance). From the credits/debits ledger.
 assets.get("/v2/assets/:asset/active-users", async (c) => {
-  const result = await coreAssetActiveUsers(c.env.CORE_DB, c.req.param("asset").toUpperCase(), lim(c, 15, 50));
-  return J(c, { result }, 300);
+  const asset = c.req.param("asset").toUpperCase();
+  const limit = lim(c, 15, 50);
+  if (!(await coreAssetExists(c.env.CORE_DB, asset))) return J(c, { result: [] }, 60);
+  const produce = async () => ({ result: await coreAssetActiveUsers(c.env.CORE_DB, asset, limit) });
+  if (limit === 15 || limit === 50) {
+    return cached(
+      c,
+      `asset:active-users:1:${asset}:${limit}`,
+      { ttl: 21600, edge: 600, swr: 86400, singleFlight: true },
+      produce,
+    );
+  }
+  return J(c, await produce(), 300);
 });
 
 // CIP-25 JSON descriptor: a description that points to a .json file (optionally `;<sha256>`, and the legacy
@@ -549,8 +595,19 @@ assets.get("/v2/assets/:asset/subassets", async (c) => {
 // Collector cohort: "holders of X also collect…" — the holders-also-hold graph. Excludes XCP (currency,
 // held by everyone). Returns related assets ranked by shared-holder count, with art-ready names.
 assets.get("/v2/assets/:asset/cohort", async (c) => {
-  const rows = await coreAssetCohort(c.env.CORE_DB, c.req.param("asset").toUpperCase(), lim(c, 18, 36));
-  return J(c, { result: rows }, 3600);
+  const asset = c.req.param("asset").toUpperCase();
+  const limit = lim(c, 18, 36);
+  if (!(await coreAssetExists(c.env.CORE_DB, asset))) return J(c, { result: [] }, 60);
+  const produce = async () => ({ result: await coreAssetCohort(c.env.CORE_DB, asset, limit) });
+  if (limit === 18 || limit === 36) {
+    return cached(
+      c,
+      `asset:cohort:1:${asset}:${limit}`,
+      { ttl: 21600, edge: 600, swr: 86400, singleFlight: true },
+      produce,
+    );
+  }
+  return J(c, await produce(), 3600);
 });
 
 // The Related tab's two strips — each related asset carries WHY it's related: the % of the subject's
@@ -559,7 +616,8 @@ assets.get("/v2/assets/:asset/cohort", async (c) => {
 // resolved server-side, so the tab needs only the asset.
 assets.get("/v2/assets/:asset/related", async (c) => {
   const asset = c.req.param("asset").toUpperCase();
-  return cached(c, `asset-related:${asset}`, { ttl: 3600, edge: 300, swr: 86400 }, async () => {
+  if (!(await coreAssetExists(c.env.CORE_DB, asset))) return J(c, { result: { collection: [], cohort: [] } }, 60);
+  return cached(c, `asset-related:${asset}`, { ttl: 3600, edge: 300, swr: 86400, singleFlight: true }, async () => {
     const coll = await coreAssetCollection(c.env.CORE_DB, asset).catch(() => null);
     const tag = coll?.tag ?? null;
     const related = await coreAssetRelated(c.env.CORE_DB, asset, tag, 12, 6);

@@ -17,7 +17,8 @@ export async function limitAssetListMiss(
   filter: { offset: number; sort?: string; query?: string },
 ): Promise<Response | undefined> {
   const prefixLength = filter.query?.trim().length ?? 0;
-  const pool = filter.offset >= 1000 || filter.sort === "supply" || prefixLength === 1 ? "bulk" : "browse";
+  const pool =
+    filter.offset >= 1000 || filter.sort === "supply" || (prefixLength > 0 && prefixLength <= 2) ? "bulk" : "browse";
   if (!(await c.env.ASSET_LIST_MISS_LIMIT.limit({ key: pool })).success) return tooManyRequests(c, 60);
   const seconds = await c.env.ASSET_LIST_BUDGET.getByName(pool).take(pool);
   if (seconds > 0) return tooManyRequests(c, seconds);
