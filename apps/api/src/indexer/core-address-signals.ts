@@ -264,18 +264,6 @@ export async function rebuildCoreAddressSignals(db: D1Database, addresses: Itera
   return (await rebuildCoreAddressSignalsWithChanges(db, addresses)).processed;
 }
 
-async function queuedIds(db: D1Database): Promise<number[]> {
-  try {
-    const value = await db
-      .prepare(`SELECT value FROM core_state WHERE key='address_signals_queue'`)
-      .first<{ value: string }>();
-    const parsed: unknown = JSON.parse(value?.value ?? "[]");
-    return Array.isArray(parsed) ? parsed.filter((id): id is number => Number.isSafeInteger(id) && id > 0) : [];
-  } catch {
-    return [];
-  }
-}
-
 async function stageHeldAssetSignals(db: D1Database, addressIds: number[], communityOnly = false): Promise<void> {
   for (let index = 0; index < addressIds.length; index += 90) {
     const chunk = addressIds.slice(index, index + 90);
@@ -346,17 +334,18 @@ export async function enqueueCoreAddressSignals(
   const names = [...new Set(addresses)].filter(Boolean);
   await stageNamedAssetSignals(db, affectedAssets);
   if (names.length === 0) return;
-  // D1 caps a statement near 100 bound variables — resolve the ids in slices.
-  const ids: number[] = [];
+  // D1 caps a statement near 100 bound variables — resolve and stage ids in slices.
   for (let index = 0; index < names.length; index += 90) {
     const chunk = names.slice(index, index + 90);
-    const rows = await db
-      .prepare(`SELECT address_id FROM address_dictionary WHERE address IN (${chunk.map(() => "?").join(",")})`)
+    await db
+      .prepare(
+        `INSERT INTO address_signal_dirty(address_id)
+         SELECT address_id FROM address_dictionary WHERE address IN (${chunk.map(() => "?").join(",")})
+         ON CONFLICT(address_id) DO NOTHING`,
+      )
       .bind(...chunk)
-      .all<{ address_id: number }>();
-    ids.push(...rows.results.map((row) => row.address_id));
+      .run();
   }
-  await setCoreState(db, "address_signals_queue", JSON.stringify([...new Set([...(await queuedIds(db)), ...ids])]));
 }
 
 // 150/step: the queue is the repair lane (the 2026-07-29 fork-gap repair queued 54k receive-only
@@ -364,20 +353,20 @@ export async function enqueueCoreAddressSignals(
 // took ~18 days, which is how the gap stayed invisible. ~9 sequential D1 reads per address keeps
 // 150 well inside a maintenance tick.
 export async function runCoreAddressSignalsStep(db: D1Database, limit = 150, force = false) {
-  const queue = await queuedIds(db);
-  if (queue.length > 0) {
-    const todo = queue.slice(0, limit);
-    // D1 caps a statement near 100 bound variables — resolve the ids in slices.
-    const addresses: string[] = [];
-    for (let index = 0; index < todo.length; index += 90) {
-      const chunk = todo.slice(index, index + 90);
-      const rows = await db
-        .prepare(`SELECT address FROM address_dictionary WHERE address_id IN (${chunk.map(() => "?").join(",")})`)
-        .bind(...chunk)
-        .all<{ address: string }>();
-      addresses.push(...rows.results.map((row) => row.address));
-    }
-    const rebuilt = await rebuildCoreAddressSignalsWithChanges(db, addresses);
+  // CROSS JOIN pins the join order to the tiny dirty table instead of scanning address_dictionary.
+  const dirty = await db
+    .prepare(
+      `SELECT dirty.address_id,dictionary.address FROM address_signal_dirty dirty
+       CROSS JOIN address_dictionary dictionary ON dictionary.address_id=dirty.address_id
+       ORDER BY dirty.address_id LIMIT ?`,
+    )
+    .bind(limit)
+    .all<{ address_id: number; address: string }>();
+  if (dirty.results.length > 0) {
+    const rebuilt = await rebuildCoreAddressSignalsWithChanges(
+      db,
+      dirty.results.map((row) => row.address),
+    );
     // Asset holder-community fields read address_signals. Propagate a queued address refresh to
     // the assets whose address projection actually changed. Stage dependencies until the address
     // queue completes so popular assets are inserted into the main work queue only once.
@@ -386,13 +375,19 @@ export async function runCoreAddressSignalsStep(db: D1Database, limit = 150, for
     // Stop after three positive address balances; burn changes and missing projections retain full fan-out.
     await stageHeldAssetSignals(db, rebuilt.allHeldAssetAddressIds);
     await stageHeldAssetSignals(db, rebuilt.holderRelevantAddressIds, true);
-    const remaining = queue.slice(todo.length);
-    await setCoreState(db, "address_signals_queue", JSON.stringify(remaining));
-    if (remaining.length === 0 && (await getCoreStateInt(db, "address_signals_cursor")) === 0)
-      await flushHeldAssetSignals(db);
+    for (let index = 0; index < dirty.results.length; index += 90) {
+      const ids = dirty.results.slice(index, index + 90).map((row) => row.address_id);
+      await db
+        .prepare(`DELETE FROM address_signal_dirty WHERE address_id IN (${ids.map(() => "?").join(",")})`)
+        .bind(...ids)
+        .run();
+    }
+    const remaining =
+      Number((await db.prepare(`SELECT COUNT(*) n FROM address_signal_dirty`).first<{ n: number }>())?.n) || 0;
+    if (remaining === 0 && (await getCoreStateInt(db, "address_signals_cursor")) === 0) await flushHeldAssetSignals(db);
     return {
       processed: rebuilt.processed,
-      queueRemaining: remaining.length,
+      queueRemaining: remaining,
       cycleComplete: false,
     };
   }

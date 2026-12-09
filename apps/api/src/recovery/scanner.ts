@@ -7,6 +7,12 @@ import { parseBareMultisig } from "#api/recovery/classifier";
 import { parseRecoveryTransaction } from "#api/recovery/raw-transaction";
 
 const CURSOR_KEY = "recovery_scan_tx_index";
+/**
+ * Only scan transactions past the canonical 24-block reorg horizon (matching sync.ts / reorg-recovery.md).
+ * Scanning unfinalized blocks would persist orphaned outputs in RECOVERY_DB and R2 and advance
+ * recovery_scan_tx_index past replacement canonical transactions after a CORE_DB rollback.
+ */
+export const RECOVERY_FINALITY_DEPTH = 24;
 
 interface CoreTransaction {
   tx_index: number;
@@ -96,11 +102,14 @@ export async function scanRecoveryTransactions(
 ): Promise<{ scanned: number; imported: number; cursor: number }> {
   const limit = Math.min(250, Math.max(1, Math.trunc(batchSize)));
   const cursor = await initializeCursor(env);
+  const tipRow = await env.CORE_DB.prepare(`SELECT MAX(block_index) tip FROM blocks`).first<{ tip: number | null }>();
+  const finalizedHeight = (Number(tipRow?.tip) || 0) - RECOVERY_FINALITY_DEPTH;
+  if (finalizedHeight <= 0) return { scanned: 0, imported: 0, cursor };
   const page = await env.CORE_DB.prepare(
     `SELECT tx_index,lower(hex(tx_hash)) txid,block_index block_height,block_time
-       FROM transactions WHERE tx_index>? ORDER BY tx_index LIMIT ?`,
+       FROM transactions WHERE tx_index>? AND block_index<=? ORDER BY tx_index LIMIT ?`,
   )
-    .bind(cursor, limit)
+    .bind(cursor, finalizedHeight, limit)
     .all<CoreTransaction>();
   if (page.results.length === 0) return { scanned: 0, imported: 0, cursor };
 

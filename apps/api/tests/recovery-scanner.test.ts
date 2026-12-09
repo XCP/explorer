@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
+import type { Env } from "#api/env";
 import { classifyRecoveryTransaction } from "#api/recovery/classifier";
-import { recoveryCandidates } from "#api/recovery/scanner";
+import { RECOVERY_FINALITY_DEPTH, recoveryCandidates, scanRecoveryTransactions } from "#api/recovery/scanner";
 
 const hex = (bytes: Uint8Array) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 const recoveryKey = hex(secp256k1.getPublicKey(new Uint8Array(32).fill(7), true));
@@ -71,4 +73,58 @@ test("a mainnet historical transaction proves its same-key continuation output",
       },
     ],
   );
+});
+
+test("scanRecoveryTransactions skips unfinalized blocks within RECOVERY_FINALITY_DEPTH of tip", async () => {
+  const core = new DatabaseSync(":memory:");
+  const recovery = new DatabaseSync(":memory:");
+  core.exec(`
+    CREATE TABLE blocks(block_index INTEGER PRIMARY KEY);
+    CREATE TABLE transactions(tx_index INTEGER PRIMARY KEY, tx_hash BLOB NOT NULL, block_index INTEGER NOT NULL, block_time INTEGER);
+    INSERT INTO blocks VALUES(1000);
+    INSERT INTO transactions VALUES(10, x'${"ab".repeat(32)}', ${1000 - RECOVERY_FINALITY_DEPTH + 1}, 1700000000);
+  `);
+  recovery.exec(`
+    CREATE TABLE recovery_state(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE recovery_outputs(txid TEXT NOT NULL, vout INTEGER NOT NULL, block_height INTEGER, PRIMARY KEY(txid,vout));
+    INSERT INTO recovery_state VALUES('recovery_scan_tx_index', '0', 1700000000);
+  `);
+  const wrap = (sqlite: DatabaseSync) =>
+    ({
+      prepare(sql: string) {
+        let params: unknown[] = [];
+        return {
+          bind(...args: unknown[]) {
+            params = args;
+            return this;
+          },
+          async first<T>() {
+            return (sqlite.prepare(sql).get(...(params as never[])) as T | undefined) ?? null;
+          },
+          async all<T>() {
+            return { results: sqlite.prepare(sql).all(...(params as never[])) as T[] };
+          },
+          async run() {
+            const res = sqlite.prepare(sql).run(...(params as never[]));
+            return { success: true, meta: { changes: Number(res.changes) } };
+          },
+        };
+      },
+    }) as unknown as D1Database;
+
+  const result = await scanRecoveryTransactions(
+    {
+      CORE_DB: wrap(core),
+      RECOVERY_DB: wrap(recovery),
+      ELECTRS_API_BASE: "https://electrs.invalid",
+    } as Env,
+    10,
+  );
+  assert.deepEqual(result, { scanned: 0, imported: 0, cursor: 0 });
+  assert.equal(
+    recovery.prepare(`SELECT value FROM recovery_state WHERE key='recovery_scan_tx_index'`).get()?.value,
+    "0",
+  );
+  core.close();
+  recovery.close();
 });

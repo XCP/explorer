@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { Env } from "#api/env";
@@ -39,27 +40,61 @@ function d1(db: DatabaseSync): D1Database {
 test("supply queue chunks identity lookups below D1's SQL-variable ceiling", async () => {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec(`CREATE TABLE core_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-    CREATE TABLE asset_dictionary(asset_id INTEGER PRIMARY KEY,asset TEXT UNIQUE NOT NULL)`);
+    CREATE TABLE asset_dictionary(asset_id INTEGER PRIMARY KEY,asset TEXT UNIQUE NOT NULL);
+    CREATE TABLE asset_supply_dirty(asset_id INTEGER PRIMARY KEY) WITHOUT ROWID`);
   const insert = sqlite.prepare(`INSERT INTO asset_dictionary VALUES(?,?)`);
   const names = Array.from({ length: SUPPLY_ID_LOOKUP_BATCH * 3 + 1 }, (_, index) => `ASSET${index}`);
   names.forEach((name, index) => insert.run(index + 1, name));
 
   await enqueueCoreSupply(d1(sqlite), names);
 
-  const queue = JSON.parse(
-    String(sqlite.prepare(`SELECT value FROM core_state WHERE key='asset_supply_queue'`).get()?.value),
-  );
+  const queue = sqlite
+    .prepare(`SELECT asset_id FROM asset_supply_dirty ORDER BY asset_id`)
+    .all()
+    .map((row) => Number(row.asset_id));
   assert.equal(queue.length, names.length);
   assert.deepEqual(
-    [...queue].sort((a: number, b: number) => a - b),
+    queue,
     names.map((_, index) => index + 1),
   );
+});
+
+test("migration 0104 preserves pending JSON queues in SQL dirty tables", () => {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(`CREATE TABLE core_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+    INSERT INTO core_state VALUES
+      ('asset_supply_queue','[2,5,2,"bad",0,-1]'),
+      ('address_signals_queue','[10,20,10]');`);
+  sqlite.exec(readFileSync("migrations-core/0104_dirty_work_queues.sql", "utf8"));
+
+  assert.deepEqual(
+    sqlite
+      .prepare(`SELECT asset_id FROM asset_supply_dirty ORDER BY asset_id`)
+      .all()
+      .map((row) => Number(row.asset_id)),
+    [2, 5],
+  );
+  assert.deepEqual(
+    sqlite
+      .prepare(`SELECT address_id FROM address_signal_dirty ORDER BY address_id`)
+      .all()
+      .map((row) => Number(row.address_id)),
+    [10, 20],
+  );
+  assert.equal(
+    sqlite
+      .prepare(`SELECT COUNT(*) n FROM core_state WHERE key IN ('asset_supply_queue','address_signals_queue')`)
+      .get()?.n,
+    0,
+  );
+  sqlite.close();
 });
 
 function supplyFixture(): DatabaseSync {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec(`
     CREATE TABLE core_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+    CREATE TABLE asset_supply_dirty(asset_id INTEGER PRIMARY KEY) WITHOUT ROWID;
     CREATE TABLE asset_dictionary(asset_id INTEGER PRIMARY KEY,asset TEXT UNIQUE NOT NULL);
     CREATE TABLE assets(asset_id INTEGER PRIMARY KEY,divisible INTEGER NOT NULL,supply TEXT,supply_normalized TEXT);
     CREATE TABLE blocks(block_index INTEGER PRIMARY KEY);
@@ -94,7 +129,13 @@ test("compact supply maintenance is exact, queued by identity, and updates deriv
   const sqlite = supplyFixture();
   const core = d1(sqlite);
   await enqueueCoreSupply(core, ["A", "A", "missing"]);
-  assert.equal(sqlite.prepare(`SELECT value FROM core_state WHERE key='asset_supply_queue'`).get()?.value, "[2]");
+  assert.deepEqual(
+    sqlite
+      .prepare(`SELECT asset_id FROM asset_supply_dirty ORDER BY asset_id`)
+      .all()
+      .map((row) => Number(row.asset_id)),
+    [2],
+  );
 
   const result = await crawlAssetSupply({ CORE_DB: core } as Env);
   assert.deepEqual(result, {
@@ -165,7 +206,7 @@ test("unchanged dirty assets and new-block XCP maintenance perform zero asset wr
   }
 
   assert.equal(writes(), 0, "SQL UPDATE triggers must not fire for unchanged raw or normalized supplies");
-  assert.equal(sqlite.prepare(`SELECT value FROM core_state WHERE key='asset_supply_queue'`).get()?.value, "[]");
+  assert.equal(sqlite.prepare(`SELECT COUNT(*) n FROM asset_supply_dirty`).get()?.n, 0);
   assert.equal(sqlite.prepare(`SELECT value FROM core_state WHERE key='asset_derived_tip'`).get()?.value, "110");
   assert.deepEqual(
     { ...sqlite.prepare(`SELECT supply,supply_normalized FROM assets WHERE asset_id=1`).get() },
@@ -237,5 +278,43 @@ test("backfill retries skip unchanged assets and retain special XCP supply", asy
   assert.deepEqual(await crawlAssetSupply({ CORE_DB: core } as Env), { phase: "backfill", complete: true });
   assert.equal(writes(), 0);
   assert.equal(sqlite.prepare(`SELECT supply FROM assets WHERE asset_id=1`).get()?.supply, "974");
+  sqlite.close();
+});
+
+test("concurrent supply enqueues survive an in-flight crawlAssetSupply drain", async () => {
+  const sqlite = supplyFixture();
+  sqlite.exec(`INSERT INTO asset_dictionary VALUES(3,'B'); INSERT INTO assets VALUES(3,0,NULL,NULL);
+    INSERT INTO issuances VALUES(3,'77',NULL,'valid');`);
+  let injected = false;
+  const raw = d1(sqlite);
+  const intercepting = {
+    prepare(sql: string) {
+      const stmt = raw.prepare(sql);
+      if (sql.includes("UPDATE fairminters")) {
+        const origRun = stmt.run.bind(stmt);
+        stmt.run = async () => {
+          if (!injected) {
+            injected = true;
+            await enqueueCoreSupply(raw, ["B"]);
+          }
+          return origRun();
+        };
+      }
+      return stmt;
+    },
+    batch: raw.batch.bind(raw),
+  } as unknown as D1Database;
+
+  await enqueueCoreSupply(raw, ["A"]);
+  const first = await crawlAssetSupply({ CORE_DB: intercepting } as Env);
+  assert.equal(first.recomputed, 1);
+  assert.equal(first.queue_remaining, 1, "B enqueued during drain must remain dirty");
+  assert.deepEqual(
+    sqlite
+      .prepare(`SELECT asset_id FROM asset_supply_dirty`)
+      .all()
+      .map((row) => Number(row.asset_id)),
+    [3],
+  );
   sqlite.close();
 });

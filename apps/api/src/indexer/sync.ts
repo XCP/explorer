@@ -35,6 +35,7 @@ import { enqueueCoreSupply } from "#api/indexer/asset-supply";
 import { enqueueCoreAddressSignals } from "#api/indexer/core-address-signals";
 import { applyCoreBalanceDeltas } from "#api/indexer/balance-store";
 import { runCoreBlockGated } from "#api/scheduler/core-block-gate";
+import { withAllMaintenanceLeases } from "#api/scheduler/maintenance-lease";
 import { balanceRollbackStatements } from "#api/queries/balance-rollback";
 
 const CHUNK = 1000; // events per API page
@@ -244,18 +245,25 @@ export async function syncCoreEvents(
       ) {
         throw new Error("Pending rollback no longer has a verified common ancestor");
       }
-      await rollbackCoreDatabase(env.CORE_DB, rollbackTo, rollbackIndex);
-      lastIndex = rollbackIndex;
-      lastBlock = cursorBlock;
-      await env.CORE_DB.batch([
-        setCoreStateStmt(env.CORE_DB, "last_event_index", String(lastIndex)),
-        setCoreStateStmt(env.CORE_DB, "last_block_index", String(lastBlock)),
-        checkpointHashStmt(env.CORE_DB, lastBlock),
-        env.CORE_DB.prepare(
-          "DELETE FROM core_state WHERE key IN ('rollback_to','rollback_event_index','rollback_cursor_block')",
-        ),
-        env.CORE_DB.prepare("DELETE FROM core_state WHERE key=?").bind(PENDING_PROTOCOL_KEY),
-      ]);
+      const rolledBack = await withAllMaintenanceLeases(
+        env.CORE_DB,
+        async () => {
+          await rollbackCoreDatabase(env.CORE_DB, rollbackTo, rollbackIndex);
+          lastIndex = rollbackIndex;
+          lastBlock = cursorBlock;
+          await env.CORE_DB.batch([
+            setCoreStateStmt(env.CORE_DB, "last_event_index", String(lastIndex)),
+            setCoreStateStmt(env.CORE_DB, "last_block_index", String(lastBlock)),
+            checkpointHashStmt(env.CORE_DB, lastBlock),
+            env.CORE_DB.prepare(
+              "DELETE FROM core_state WHERE key IN ('rollback_to','rollback_event_index','rollback_cursor_block')",
+            ),
+            env.CORE_DB.prepare("DELETE FROM core_state WHERE key=?").bind(PENDING_PROTOCOL_KEY),
+          ]);
+        },
+        LOCK_TTL,
+      );
+      if (!rolledBack) return { deferred: "maintenance_active", caught_up: false };
     }
 
     const [tip, sourceTipBlock] = await Promise.all([
@@ -320,24 +328,31 @@ export async function syncCoreEvents(
         if (!found) throw new Error("Counterparty reorg has no verified common ancestor within 24 blocks");
         const rollbackIndex = await eventCursorBeforeBlock(env.COUNTERPARTY_API_BASE, lastIndex, rollbackTo);
         const cursorBlock = Math.min(lastBlock, rollbackTo);
-        await env.CORE_DB.batch([
-          setCoreStateStmt(env.CORE_DB, "rollback_to", String(rollbackTo)),
-          setCoreStateStmt(env.CORE_DB, "rollback_event_index", String(rollbackIndex)),
-          setCoreStateStmt(env.CORE_DB, "rollback_cursor_block", String(cursorBlock)),
-        ]);
-        await rollbackCoreDatabase(env.CORE_DB, rollbackTo, rollbackIndex);
-        retainedIdentities = [];
-        lastIndex = rollbackIndex;
-        lastBlock = cursorBlock;
-        await env.CORE_DB.batch([
-          setCoreStateStmt(env.CORE_DB, "last_event_index", String(lastIndex)),
-          setCoreStateStmt(env.CORE_DB, "last_block_index", String(lastBlock)),
-          checkpointHashStmt(env.CORE_DB, lastBlock),
-          env.CORE_DB.prepare(
-            "DELETE FROM core_state WHERE key IN ('rollback_to','rollback_event_index','rollback_cursor_block')",
-          ),
-          env.CORE_DB.prepare("DELETE FROM core_state WHERE key=?").bind(PENDING_PROTOCOL_KEY),
-        ]);
+        const rolledBack = await withAllMaintenanceLeases(
+          env.CORE_DB,
+          async () => {
+            await env.CORE_DB.batch([
+              setCoreStateStmt(env.CORE_DB, "rollback_to", String(rollbackTo)),
+              setCoreStateStmt(env.CORE_DB, "rollback_event_index", String(rollbackIndex)),
+              setCoreStateStmt(env.CORE_DB, "rollback_cursor_block", String(cursorBlock)),
+            ]);
+            await rollbackCoreDatabase(env.CORE_DB, rollbackTo, rollbackIndex);
+            retainedIdentities = [];
+            lastIndex = rollbackIndex;
+            lastBlock = cursorBlock;
+            await env.CORE_DB.batch([
+              setCoreStateStmt(env.CORE_DB, "last_event_index", String(lastIndex)),
+              setCoreStateStmt(env.CORE_DB, "last_block_index", String(lastBlock)),
+              checkpointHashStmt(env.CORE_DB, lastBlock),
+              env.CORE_DB.prepare(
+                "DELETE FROM core_state WHERE key IN ('rollback_to','rollback_event_index','rollback_cursor_block')",
+              ),
+              env.CORE_DB.prepare("DELETE FROM core_state WHERE key=?").bind(PENDING_PROTOCOL_KEY),
+            ]);
+          },
+          LOCK_TTL,
+        );
+        if (!rolledBack) return { deferred: "maintenance_active", caught_up: false };
       }
     } else if (pendingMismatch !== null) throw new Error("Protocol changed before first checkpoint; rebuild required");
     const cap = Math.min(opts.maxEvents ?? MAX_EVENTS_PER_RUN, MAX_EVENTS_PER_RUN);
@@ -610,6 +625,9 @@ export async function rollbackCoreDatabase(db: D1Database, rollbackTo: number, r
   // Orphan ledger stays until all restores commit, so a crashed rollback can retry.
   await deleteAbove(db, "ledger_events", rollbackTo);
   await db.batch([
+    // Expire D1 response cache rows into SWR instead of deleting them: readers trigger single-winner
+    // background refreshes against the canonical branch without causing a cold-cache stampede.
+    db.prepare(`UPDATE cache SET expires_at=unixepoch()-1 WHERE expires_at>=unixepoch()`),
     setCoreStateStmt(db, "last_block_index", String(rollbackTo)),
     setCoreStateStmt(db, "trades_cur_dex", String(rollbackTo)),
     setCoreStateStmt(db, "trades_cur_dispense_payments", String(rollbackTo)),

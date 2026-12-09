@@ -8,33 +8,21 @@ const DIRTY_PER_RUN = 400;
 const FAIRMINTER_FULL_REPAIR_INTERVAL = 1_008;
 export const SUPPLY_ID_LOOKUP_BATCH = 90;
 
-async function numberQueue(db: D1Database): Promise<number[]> {
-  const value = await getCoreState(db, "asset_supply_queue");
-  if (!value) return [];
-  try {
-    const parsed: unknown = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed.filter((id): id is number => Number.isSafeInteger(id) && id > 0) : [];
-  } catch {
-    return [];
-  }
-}
-
 export async function enqueueCoreSupply(db: D1Database, assets: Iterable<string>): Promise<void> {
   const names = [...new Set(assets)].filter(Boolean);
   if (names.length === 0) return;
-  const ids: number[] = [];
   for (let offset = 0; offset < names.length; offset += SUPPLY_ID_LOOKUP_BATCH) {
     const chunk = names.slice(offset, offset + SUPPLY_ID_LOOKUP_BATCH);
     const placeholders = chunk.map(() => "?").join(",");
-    const rows = await db
-      .prepare(`SELECT asset_id FROM asset_dictionary WHERE asset IN (${placeholders})`)
+    await db
+      .prepare(
+        `INSERT INTO asset_supply_dirty(asset_id)
+         SELECT asset_id FROM asset_dictionary WHERE asset IN (${placeholders})
+         ON CONFLICT(asset_id) DO NOTHING`,
+      )
       .bind(...chunk)
-      .all<{ asset_id: number }>();
-    ids.push(...rows.results.map((row) => row.asset_id));
+      .run();
   }
-  const queue = await numberQueue(db);
-  const merged = [...new Set([...queue, ...ids])];
-  await setCoreState(db, "asset_supply_queue", JSON.stringify(merged));
 }
 
 const SUPPLY_EXPR = `CAST((
@@ -164,8 +152,11 @@ export async function crawlAssetSupply(env: Env): Promise<Record<string, unknown
 
   const tip = Number((await db.prepare(`SELECT MAX(block_index) tip FROM blocks`).first<{ tip: number }>())?.tip) || 0;
   const derivedDue = Number.parseInt((await getCoreState(db, "asset_derived_tip")) ?? "-1", 10) < tip;
-  const queue = await numberQueue(db);
-  const todo = queue.slice(0, DIRTY_PER_RUN);
+  const dirty = await db
+    .prepare(`SELECT asset_id FROM asset_supply_dirty ORDER BY asset_id LIMIT ?`)
+    .bind(DIRTY_PER_RUN)
+    .all<{ asset_id: number }>();
+  const todo = dirty.results.map((row) => row.asset_id);
   // D1 caps a statement at ~100 bound variables; an issuance wave can push the dirty queue far past
   // that, so the IN list goes in bounded slices (one oversized statement threw every run, freezing
   // the queue AND the derived recompute below while the queue kept growing).
@@ -181,9 +172,17 @@ export async function crawlAssetSupply(env: Env): Promise<Record<string, unknown
     fullRepairValue === null || tip < fullRepairBlock || tip - fullRepairBlock >= FAIRMINTER_FULL_REPAIR_INTERVAL;
   const fairminters = await refreshFairminters(db, fairmintersFull ? null : todo);
   if (fairmintersFull) await setCoreState(db, "fairminters_full_repair_block", tip);
-  // Advance only after the asset-scoped dependent projection succeeds. A retry can safely repeat
-  // the supply writes, while advancing first could lose the fairminter update until the weekly sweep.
-  await setCoreState(db, "asset_supply_queue", JSON.stringify(queue.slice(DIRTY_PER_RUN)));
+  // Delete only the processed dirty IDs after the asset-scoped dependent projection succeeds so
+  // concurrent replay enqueues into asset_supply_dirty are never overwritten or dropped.
+  for (let index = 0; index < todo.length; index += 90) {
+    const chunk = todo.slice(index, index + 90);
+    await db
+      .prepare(`DELETE FROM asset_supply_dirty WHERE asset_id IN (${chunk.map(() => "?").join(",")})`)
+      .bind(...chunk)
+      .run();
+  }
+  const remaining =
+    Number((await db.prepare(`SELECT COUNT(*) n FROM asset_supply_dirty`).first<{ n: number }>())?.n) || 0;
   if (derivedDue) {
     await recomputeXcp(db);
     const pools = await refreshPools(db);
@@ -191,7 +190,7 @@ export async function crawlAssetSupply(env: Env): Promise<Record<string, unknown
     return {
       phase: "maintenance",
       recomputed: todo.length,
-      queue_remaining: Math.max(0, queue.length - todo.length),
+      queue_remaining: remaining,
       fairminters,
       fairminters_full: fairmintersFull,
       pools,
@@ -201,7 +200,7 @@ export async function crawlAssetSupply(env: Env): Promise<Record<string, unknown
     return {
       phase: "maintenance",
       recomputed: todo.length,
-      queue_remaining: Math.max(0, queue.length - todo.length),
+      queue_remaining: remaining,
       fairminters,
       fairminters_full: fairmintersFull,
       derived: "current",
@@ -210,7 +209,7 @@ export async function crawlAssetSupply(env: Env): Promise<Record<string, unknown
   return {
     phase: "maintenance",
     recomputed: todo.length,
-    queue_remaining: Math.max(0, queue.length - todo.length),
+    queue_remaining: remaining,
     derived: "current",
   };
 }
