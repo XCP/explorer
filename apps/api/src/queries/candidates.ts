@@ -10,8 +10,17 @@
  * chosen counts over only those seeds. The second stage uses one JSON bind, avoiding both repeated
  * collector scans and D1's SQL-variable ceiling.
  */
+import type { Envelope } from "@xcp/shared/envelope";
+import type { CollectionCandidate, CollectionCandidatesPayload } from "@xcp/shared/collections";
+import type { Env } from "#api/env";
 import { PERSONA } from "#api/reputation/config";
-import { q } from "#api/db";
+import { q, retryOverloadedRead } from "#api/db";
+
+export const COLLECTION_CANDIDATES_CACHE_KEY = "collection-candidates:chosen:2";
+export const COLLECTION_CANDIDATES_TTL = 86_400;
+const REFRESH_AHEAD_SECONDS = 2 * 3600;
+const SEED_LIMIT = 150;
+const BOARD_SIZE = 100;
 
 const COLLECTION_SOURCES = "'manual','issuer','discovered','collection','digirare','tokenscan'";
 
@@ -137,17 +146,101 @@ export const CHOSEN_COLLECTOR_COUNTS_SQL = `WITH target(asset_id) AS MATERIALIZE
      WHERE CAST(b.quantity AS INTEGER)>0 AND ${COLLECTOR_PREDICATE}
      GROUP BY b.asset_id`;
 
-const STAGE2_CHUNK_SIZE = 15;
+const STAGE2_CHUNK_SIZE = 10;
 
-/** Stage 2: collector holders with a CHOSEN acquisition path, chunked sequentially into small asset
- *  batches so heavy airdrop seeds never hold single-threaded D1 long enough to stall other readers. */
-export async function chosenCollectorCounts(db: D1Database, assetIds: number[]): Promise<ChosenCountRow[]> {
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Partition seeds round-robin across chunks so the highest-holder assets (which carry the most
+ *  historical sends, e.g. LTBCOIN / FLDC / SJCX) spread across separate D1 statements instead of
+ *  clustering into chunk 0 and tripping D1's per-window CPU breaker. */
+export function interleaveAssetChunks(ids: number[], chunkSize = STAGE2_CHUNK_SIZE): number[][] {
+  if (ids.length === 0) return [];
+  const chunkCount = Math.ceil(ids.length / chunkSize);
+  const chunks: number[][] = Array.from({ length: chunkCount }, () => []);
+  for (let i = 0; i < ids.length; i++) chunks[i % chunkCount]!.push(ids[i]!);
+  return chunks;
+}
+
+export interface CandidateBuildOptions {
+  pauseMs?: number;
+  retryOverload?: boolean;
+}
+
+/** Stage 2: collector holders with a CHOSEN acquisition path, interleaved into small sequential
+ *  batches so heavy seeds never hold single-threaded D1 long enough to stall other readers. */
+export async function chosenCollectorCounts(
+  db: D1Database,
+  assetIds: number[],
+  options: CandidateBuildOptions = {},
+): Promise<ChosenCountRow[]> {
   if (assetIds.length === 0) return [];
-  const ids = [...new Set(assetIds)];
+  const { pauseMs = 0, retryOverload = false } = options;
+  const chunks = interleaveAssetChunks([...new Set(assetIds)], STAGE2_CHUNK_SIZE);
   const rows: ChosenCountRow[] = [];
-  for (let offset = 0; offset < ids.length; offset += STAGE2_CHUNK_SIZE) {
-    const chunk = ids.slice(offset, offset + STAGE2_CHUNK_SIZE);
-    rows.push(...(await q<ChosenCountRow>(db, CHOSEN_COLLECTOR_COUNTS_SQL, JSON.stringify(chunk))));
+  for (let i = 0; i < chunks.length; i++) {
+    if (i > 0 && pauseMs > 0) await pause(pauseMs);
+    const run = () => q<ChosenCountRow>(db, CHOSEN_COLLECTOR_COUNTS_SQL, JSON.stringify(chunks[i]!));
+    rows.push(...(retryOverload ? await retryOverloadedRead(run) : await run()));
   }
   return rows;
+}
+
+export async function buildCollectionCandidates(
+  db: D1Database,
+  options: CandidateBuildOptions = {},
+): Promise<Envelope<CollectionCandidatesPayload>> {
+  const { pauseMs = 0, retryOverload = false } = options;
+  const runSeeds = () => collectorCandidateSeeds(db, SEED_LIMIT);
+  const seeds = retryOverload ? await retryOverloadedRead(runSeeds) : await runSeeds();
+  if (pauseMs > 0) await pause(pauseMs);
+  const chosen = new Map<number, number>();
+  for (const row of await chosenCollectorCounts(
+    db,
+    seeds.map((seed) => seed.asset_id),
+    { pauseMs: Math.min(pauseMs, 500), retryOverload },
+  )) {
+    chosen.set(row.asset_id, row.chosen_collectors);
+  }
+  const board: CollectionCandidate[] = seeds
+    .map((seed) => ({
+      asset: seed.asset,
+      asset_longname: seed.asset_longname,
+      issuer: seed.issuer,
+      chosen_collectors: chosen.get(seed.asset_id) ?? 0,
+      collector_holders: seed.collector_holders,
+      holders: seed.holders,
+    }))
+    .filter((row) => row.chosen_collectors > 0)
+    .sort((a, b) => b.chosen_collectors - a.chosen_collectors)
+    .slice(0, BOARD_SIZE);
+  return { result: { candidates: board } };
+}
+
+/** Daily scheduled refresh for GET /v2/collections/candidates. On all other ticks this is a single
+ *  PK lookup (<1 ms); once every ~22h it computes the board gently in interleaved chunks so no
+ *  public HTTP request ever has to run the multi-million-row aggregate inline. */
+export async function refreshCollectionCandidates(
+  env: Env,
+  options: CandidateBuildOptions = { pauseMs: 1_500, retryOverload: true },
+): Promise<{ refreshed: boolean; candidates?: number }> {
+  const now = Math.floor(Date.now() / 1000);
+  const current = await env.CORE_DB.prepare(`SELECT expires_at, length(body) body_len FROM cache WHERE key=?`)
+    .bind(COLLECTION_CANDIDATES_CACHE_KEY)
+    .first<{ expires_at: number; body_len: number }>();
+  if (current && current.body_len > 0 && current.expires_at - now > REFRESH_AHEAD_SECONDS) {
+    return { refreshed: false };
+  }
+  const envelope = await buildCollectionCandidates(env.CORE_DB, options);
+  const body = JSON.stringify(envelope);
+  const write = () =>
+    env.CORE_DB.prepare(
+      `INSERT INTO cache (key,body,ctype,expires_at,refreshing_until) VALUES (?,?,'application/json',?,0)
+       ON CONFLICT(key) DO UPDATE SET body=excluded.body, ctype=excluded.ctype,
+         expires_at=excluded.expires_at, refreshing_until=0`,
+    )
+      .bind(COLLECTION_CANDIDATES_CACHE_KEY, body, Math.floor(Date.now() / 1000) + COLLECTION_CANDIDATES_TTL)
+      .run();
+  if (options.retryOverload) await retryOverloadedRead(write);
+  else await write();
+  return { refreshed: true, candidates: envelope.result.candidates.length };
 }

@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { CHOSEN_COLLECTOR_COUNTS_SQL, chosenCollectorCounts, collectorCandidateSeeds } from "#api/queries/candidates";
+import type { Env } from "#api/env";
+import {
+  CHOSEN_COLLECTOR_COUNTS_SQL,
+  COLLECTION_CANDIDATES_CACHE_KEY,
+  chosenCollectorCounts,
+  collectorCandidateSeeds,
+  interleaveAssetChunks,
+  refreshCollectionCandidates,
+} from "#api/queries/candidates";
 
 const migrations = readdirSync("migrations-core")
   .filter((name) => name.endsWith(".sql"))
@@ -21,6 +29,13 @@ class Statement {
   }
   async all<T>() {
     return { results: this.db.prepare(this.sql).all(...this.values) as T[] };
+  }
+  async first<T>() {
+    return (this.db.prepare(this.sql).get(...this.values) as T | undefined) ?? null;
+  }
+  async run() {
+    const info = this.db.prepare(this.sql).run(...this.values);
+    return { meta: { changes: Number(info.changes) } };
   }
 }
 
@@ -124,4 +139,23 @@ test("collection candidates aggregate holders before enrichment and retain the c
       `Stage 2 plan must not full-scan ("${forbidden}"); got:\n${plan.join("\n")}`,
     );
   }
+
+  // Interleaving spreads the top heavy assets across distinct chunks rather than clustering them in chunk 0.
+  const chunks = interleaveAssetChunks([1, 2, 3, 4, 5, 6], 2);
+  assert.deepEqual(chunks, [
+    [1, 4],
+    [2, 5],
+    [3, 6],
+  ]);
+
+  // Scheduled refresh populates an empty cache, skips while fresh, and refreshes ahead of expiry.
+  const env = { CORE_DB: core } as Env;
+  const first = await refreshCollectionCandidates(env, { pauseMs: 0, retryOverload: false });
+  assert.deepEqual(first, { refreshed: true, candidates: 1 });
+  const second = await refreshCollectionCandidates(env, { pauseMs: 0, retryOverload: false });
+  assert.deepEqual(second, { refreshed: false });
+  const expiring = Math.floor(Date.now() / 1000) + 60;
+  db.prepare(`UPDATE cache SET expires_at=? WHERE key=?`).run(expiring, COLLECTION_CANDIDATES_CACHE_KEY);
+  const third = await refreshCollectionCandidates(env, { pauseMs: 0, retryOverload: false });
+  assert.deepEqual(third, { refreshed: true, candidates: 1 });
 });

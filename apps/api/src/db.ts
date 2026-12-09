@@ -54,7 +54,7 @@ export async function retryOverloadedRead<T>(query: () => Promise<T>): Promise<T
     try {
       return await query();
     } catch (error) {
-      if (attempt >= 2 || !(error instanceof Error) || !error.message.includes("overloaded")) throw error;
+      if (attempt >= 2 || !isD1Overloaded(error)) throw error;
       await new Promise((resolve) => setTimeout(resolve, 11000));
     }
   }

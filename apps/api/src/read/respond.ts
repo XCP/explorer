@@ -54,7 +54,7 @@ export async function retryD1CacheWrite(
       await write();
       return;
     } catch (error) {
-      const overloaded = error instanceof Error && error.message.includes("D1 DB is overloaded");
+      const overloaded = isD1Overloaded(error);
       if (!overloaded || attempt >= CACHE_WRITE_RETRY_DELAYS_MS.length) throw error;
       await pause(CACHE_WRITE_RETRY_DELAYS_MS[attempt]!);
     }
