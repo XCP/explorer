@@ -177,14 +177,16 @@ export async function cached(
       }
     }
   }
+  let singleFlightLeaseUntil: number | null = null;
   if (opts.singleFlight) {
+    singleFlightLeaseUntil = now + 300;
     const claim = await cacheDb
       .prepare(
         `INSERT INTO cache(key,body,ctype,expires_at,refreshing_until) VALUES(?,'','application/json',?,?)
        ON CONFLICT(key) DO UPDATE SET refreshing_until=excluded.refreshing_until
        WHERE cache.expires_at<=? AND cache.refreshing_until<?`,
       )
-      .bind(key, now, now + 300, now, now)
+      .bind(key, now, singleFlightLeaseUntil, now, now)
       .run();
     if (!claim.meta.changes) {
       const winner = await cacheDb
@@ -196,7 +198,20 @@ export async function cached(
     }
   }
   const started = Date.now();
-  const response = send(await write()); // miss / too stale: compute now
+  let body: string;
+  try {
+    body = await write(); // miss / too stale: compute now
+  } catch (error) {
+    if (singleFlightLeaseUntil !== null) {
+      await cacheDb
+        .prepare(`UPDATE cache SET refreshing_until=0 WHERE key=? AND refreshing_until=?`)
+        .bind(key, singleFlightLeaseUntil)
+        .run()
+        .catch(() => {});
+    }
+    throw error;
+  }
+  const response = send(body);
   response.headers.set("x-d1-cache", "MISS");
   response.headers.set("server-timing", `producer;dur=${Date.now() - started}`);
   return response;

@@ -290,36 +290,50 @@ export function coreAssetRelated(
   );
 }
 
-export function coreAssetActivityVenues(
+export async function coreAssetActivityVenues(
   db: D1Database,
   asset: string,
 ): Promise<{ month: string; orders: number; dispensers: number }[]> {
   // Split the two-sided order_matches and orders predicates into per-side indexed seeks so SQLite
   // uses idx_order_matches_forward_asset / backward_asset and idx_orders_give_block / get_block
   // instead of full-scanning ~566k rows; the inequality guard on the second branch keeps self-pairs counted once.
-  return q(
+  // Keep each query <= 4 compound SELECT terms to stay under D1's 5-term compound SELECT limit.
+  const orderRows = await q<{ month: string; orders: number }>(
     db,
     `WITH identity AS (SELECT asset_id FROM asset_dictionary WHERE asset=?1)
-     SELECT month,SUM(CASE WHEN kind IN ('match','order') THEN n ELSE 0 END) orders,
-       SUM(CASE WHEN kind IN ('dispense','dispenser') THEN n ELSE 0 END) dispensers
-     FROM (
-       SELECT strftime('%Y-%m',block_time,'unixepoch') month,'match' kind,COUNT(*) n FROM order_matches
+     SELECT month,SUM(n) orders FROM (
+       SELECT strftime('%Y-%m',block_time,'unixepoch') month,COUNT(*) n FROM order_matches
         WHERE forward_asset_id=(SELECT asset_id FROM identity) GROUP BY 1
-       UNION ALL SELECT strftime('%Y-%m',block_time,'unixepoch'),'match',COUNT(*) FROM order_matches
+       UNION ALL SELECT strftime('%Y-%m',block_time,'unixepoch'),COUNT(*) FROM order_matches
         WHERE backward_asset_id=(SELECT asset_id FROM identity)
           AND forward_asset_id<>(SELECT asset_id FROM identity) GROUP BY 1
-       UNION ALL SELECT strftime('%Y-%m',block_time,'unixepoch'),'order',COUNT(*) FROM orders
+       UNION ALL SELECT strftime('%Y-%m',block_time,'unixepoch'),COUNT(*) FROM orders
         WHERE give_asset_id=(SELECT asset_id FROM identity) GROUP BY 1
-       UNION ALL SELECT strftime('%Y-%m',block_time,'unixepoch'),'order',COUNT(*) FROM orders
+       UNION ALL SELECT strftime('%Y-%m',block_time,'unixepoch'),COUNT(*) FROM orders
         WHERE get_asset_id=(SELECT asset_id FROM identity)
           AND give_asset_id<>(SELECT asset_id FROM identity) GROUP BY 1
-       UNION ALL SELECT strftime('%Y-%m',block_time,'unixepoch'),'dispense',COUNT(*) FROM dispenses
-        WHERE asset_id=(SELECT asset_id FROM identity) GROUP BY 1
-       UNION ALL SELECT strftime('%Y-%m',block_time,'unixepoch'),'dispenser',COUNT(*) FROM dispensers
-        WHERE asset_id=(SELECT asset_id FROM identity) GROUP BY 1
-     ) GROUP BY month`,
+     ) WHERE month IS NOT NULL GROUP BY month`,
     asset,
   );
+  const dispenserRows = await q<{ month: string; dispensers: number }>(
+    db,
+    `WITH identity AS (SELECT asset_id FROM asset_dictionary WHERE asset=?1)
+     SELECT month,SUM(n) dispensers FROM (
+       SELECT strftime('%Y-%m',block_time,'unixepoch') month,COUNT(*) n FROM dispenses
+        WHERE asset_id=(SELECT asset_id FROM identity) GROUP BY 1
+       UNION ALL SELECT strftime('%Y-%m',block_time,'unixepoch'),COUNT(*) FROM dispensers
+        WHERE asset_id=(SELECT asset_id FROM identity) GROUP BY 1
+     ) WHERE month IS NOT NULL GROUP BY month`,
+    asset,
+  );
+  const byMonth = new Map<string, { month: string; orders: number; dispensers: number }>();
+  for (const r of orderRows) byMonth.set(r.month, { month: r.month, orders: r.orders, dispensers: 0 });
+  for (const r of dispenserRows) {
+    const existing = byMonth.get(r.month);
+    if (existing) existing.dispensers = r.dispensers;
+    else byMonth.set(r.month, { month: r.month, orders: 0, dispensers: r.dispensers });
+  }
+  return [...byMonth.values()];
 }
 
 export function coreAssetActivityFlows(
