@@ -5,14 +5,16 @@ const STATE_GENERATION = "exchange_top_assets_generation";
 const STATE_REFRESH_BLOCK = "exchange_top_assets_refreshed_block";
 const REFRESH_BLOCK_INTERVAL = 144;
 
+// Drive from the tiny exchange-address set (~27 rows) into idx_sends_destination via CROSS JOIN:
+// without explicit join order, SQLite scans the entire sends table (~2.4M rows / 10.5s).
 export const BUILD_EXCHANGE_TOP_ASSETS_SQL = `
   INSERT INTO exchange_top_assets (generation, asset_id, depositors)
   SELECT ?, ranked.asset_id, ranked.depositors
   FROM (
     SELECT s.asset_id, COUNT(DISTINCT s.source_id) AS depositors
-    FROM sends s
-    JOIN address_signals e ON e.address_id=s.destination_id AND e.is_exchange=1
-    WHERE s.asset_id IS NOT NULL AND s.source_id IS NOT NULL
+    FROM address_signals e
+    CROSS JOIN sends s ON s.destination_id=e.address_id
+    WHERE e.is_exchange=1 AND s.asset_id IS NOT NULL AND s.source_id IS NOT NULL
     GROUP BY s.asset_id
     ORDER BY depositors DESC, s.asset_id ASC
     LIMIT 15

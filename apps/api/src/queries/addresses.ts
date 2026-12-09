@@ -382,29 +382,38 @@ export async function addressCensus(db: D1Database): Promise<AddressCensus> {
        GROUP BY kind`,
     ),
     await aggregate<{ persona: string; addresses: number }>(
-      `WITH classified AS (
-         SELECT CASE
-           WHEN s.is_exchange=1 OR s.is_deposit=1 OR s.is_emblem_vault=1 OR s.is_burn=1 THEN 'service'
-           WHEN s.vault_scams+s.shell_scams+s.dump_scams > 0 THEN 'integrity'
-           WHEN r.reputation IS NULL THEN 'unrated'
-           ELSE (
-             WITH role(k, i, ok, w) AS (
-               SELECT 'creator',
-                 ln(1+s.assets_issued+s.stamps_created+2*s.src20_deploys)/ln(1+${P.creatorCap}),
-                 s.assets_issued+s.stamps_created+2*s.src20_deploys >= ${P.creatorFloor}, 4
-               UNION ALL SELECT 'merchant', ln(1+s.dispenses)/ln(1+${P.merchantCap}), s.dispenses >= ${P.merchantFloor}, 3
-               UNION ALL SELECT 'trader', ln(1+s.dex_trades)/ln(1+${P.traderCap}), s.dex_trades >= ${P.traderFloor}, 2
-               UNION ALL SELECT 'collector',
-                 ln(1+s.assets_held+0.5*s.assets_received)/ln(1+${P.collectorCap}), s.assets_held >= ${P.collectorFloor}, 1
-             )
-             SELECT COALESCE(
-               (SELECT k FROM role WHERE ok ORDER BY MIN(i,1.0) DESC, w DESC LIMIT 1),
-               CASE WHEN s.assets_held > 0 THEN 'light' ELSE 'dormant' END)
-           )
-         END persona
+      // Pure-arithmetic tie-broken MAX replaces a per-row 4-way UNION ALL subquery, and +s.last_block>0
+      // keeps SQLite on a sequential address_signals PK scan instead of 415k random seeks via
+      // idx_address_signals_activity (~93% of rows are active).
+      `WITH scores AS (
+         SELECT
+           s.is_exchange, s.is_deposit, s.is_emblem_vault, s.is_burn,
+           s.vault_scams+s.shell_scams+s.dump_scams scams,
+           r.reputation,
+           s.assets_held,
+           CASE WHEN r.reputation IS NOT NULL AND s.assets_issued+s.stamps_created+2*s.src20_deploys >= ${P.creatorFloor}
+             THEN MIN(ln(1+s.assets_issued+s.stamps_created+2*s.src20_deploys)/ln(1+${P.creatorCap}), 1.0) ELSE -1 END c,
+           CASE WHEN r.reputation IS NOT NULL AND s.dispenses >= ${P.merchantFloor}
+             THEN MIN(ln(1+s.dispenses)/ln(1+${P.merchantCap}), 1.0) ELSE -1 END m,
+           CASE WHEN r.reputation IS NOT NULL AND s.dex_trades >= ${P.traderFloor}
+             THEN MIN(ln(1+s.dex_trades)/ln(1+${P.traderCap}), 1.0) ELSE -1 END t,
+           CASE WHEN r.reputation IS NOT NULL AND s.assets_held >= ${P.collectorFloor}
+             THEN MIN(ln(1+s.assets_held+0.5*s.assets_received)/ln(1+${P.collectorCap}), 1.0) ELSE -1 END l
          FROM address_signals s
          LEFT JOIN address_reputations r ON r.address_id=s.address_id
-         WHERE s.last_block > 0
+         WHERE +s.last_block > 0
+       ), classified AS (
+         SELECT CASE
+           WHEN is_exchange=1 OR is_deposit=1 OR is_emblem_vault=1 OR is_burn=1 THEN 'service'
+           WHEN scams > 0 THEN 'integrity'
+           WHEN reputation IS NULL THEN 'unrated'
+           WHEN MAX(c, m, t, l) < 0 THEN CASE WHEN assets_held > 0 THEN 'light' ELSE 'dormant' END
+           WHEN c = MAX(c, m, t, l) THEN 'creator'
+           WHEN m = MAX(c, m, t, l) THEN 'merchant'
+           WHEN t = MAX(c, m, t, l) THEN 'trader'
+           ELSE 'collector'
+         END persona
+         FROM scores
        )
        SELECT persona, COUNT(*) addresses FROM classified GROUP BY persona ORDER BY addresses DESC`,
     ),

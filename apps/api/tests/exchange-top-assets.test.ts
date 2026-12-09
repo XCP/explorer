@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { BUILD_EXCHANGE_TOP_ASSETS_SQL } from "#api/indexer/exchange-top-assets";
 
@@ -75,4 +76,24 @@ test("exchange leaderboard read uses only compact indexes", () => {
   const details = plan.map((row) => row.detail).join("\n");
   assert.match(details, /idx_exchange_top_assets_rank|PRIMARY KEY/);
   assert.equal(/SCAN sends|SCAN address_signals/.test(details), false, details);
+});
+
+test("exchange leaderboard build drives from exchange addresses into idx_sends_destination", () => {
+  const db = new DatabaseSync(":memory:");
+  for (const name of readdirSync("migrations-core")
+    .filter((f) => f.endsWith(".sql"))
+    .sort()) {
+    db.exec(readFileSync(`migrations-core/${name}`, "utf8"));
+  }
+  const plan = (db.prepare(`EXPLAIN QUERY PLAN ${BUILD_EXCHANGE_TOP_ASSETS_SQL}`).all(1) as { detail: string }[]).map(
+    (row) => row.detail,
+  );
+  assert.ok(
+    plan.some((line) => line.includes("SEARCH s USING INDEX idx_sends_destination (destination_id=?)")),
+    `expected idx_sends_destination seek, got:\n${plan.join("\n")}`,
+  );
+  assert.ok(
+    !plan.some((line) => line.includes("idx_sends_asset")),
+    `must not scan all sends via idx_sends_asset, got:\n${plan.join("\n")}`,
+  );
 });
