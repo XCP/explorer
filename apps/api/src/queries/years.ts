@@ -75,31 +75,32 @@ export function yearAssetLedger(db: D1Database) {
 }
 
 /** Single-year bounded variants so refreshing the active partial year never re-scans 2014..prior. */
+export const SINGLE_YEAR_ACTIVITY_SQL = `WITH year_blocks AS MATERIALIZED (
+  SELECT block_index FROM blocks INDEXED BY idx_blocks_time WHERE block_time>=?1 AND block_time<?2
+)
+SELECT COUNT(*) transactions, COUNT(DISTINCT tx.source_id) actors
+FROM year_blocks JOIN transactions tx INDEXED BY idx_transactions_block USING(block_index)`;
+
 export function singleYearActivity(db: D1Database, start: number, end: number) {
-  return one<{ transactions: number; actors: number }>(
-    db,
-    `SELECT COUNT(*) transactions, COUNT(DISTINCT source_id) actors
-     FROM transactions WHERE block_time>=?1 AND block_time<?2`,
-    start,
-    end,
-  );
+  return one<{ transactions: number; actors: number }>(db, SINGLE_YEAR_ACTIVITY_SQL, start, end);
 }
 
+export const SINGLE_YEAR_NEWCOMERS_SQL = `WITH year_blocks AS MATERIALIZED (
+  SELECT block_index FROM blocks INDEXED BY idx_blocks_time WHERE block_time>=?1 AND block_time<?2
+),
+cur_sources AS MATERIALIZED (
+  SELECT DISTINCT tx.source_id
+  FROM year_blocks JOIN transactions tx INDEXED BY idx_transactions_block USING(block_index)
+),
+first_block AS (SELECT MIN(block_index) b FROM year_blocks)
+SELECT COUNT(*) newcomers FROM cur_sources
+WHERE NOT EXISTS (
+  SELECT 1 FROM transactions prior INDEXED BY idx_transactions_source
+  WHERE prior.source_id=cur_sources.source_id AND prior.block_index<(SELECT b FROM first_block)
+)`;
+
 export function singleYearNewcomers(db: D1Database, start: number, end: number) {
-  return one<{ newcomers: number }>(
-    db,
-    `SELECT COUNT(*) newcomers FROM (
-       SELECT DISTINCT tx.source_id
-       FROM transactions tx
-       WHERE tx.block_time>=?1 AND tx.block_time<?2
-         AND NOT EXISTS (
-           SELECT 1 FROM transactions prior
-           WHERE prior.source_id=tx.source_id AND prior.block_time<?1
-         )
-     )`,
-    start,
-    end,
-  );
+  return one<{ newcomers: number }>(db, SINGLE_YEAR_NEWCOMERS_SQL, start, end);
 }
 
 export function singleYearAssets(db: D1Database, start: number, end: number) {

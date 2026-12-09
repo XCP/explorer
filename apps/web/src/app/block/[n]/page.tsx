@@ -9,8 +9,9 @@ import { RecordTable } from "@/features/records/components/record-table";
 import { type Col, txCell, addrCell } from "@/features/records/cells";
 import { commas, short, ts } from "@/lib/format";
 
-export const revalidate = 60;
-export const generateStaticParams = () => [];
+// Kept dynamic: ~900k+ historical blocks are mostly one-off crawler hits, and
+// finalized /v2/blocks/:n responses are already edge-cached for 24h in xcp-api
+// without paying an R2 PutObject per single-visit block page.
 
 // Returns null on 404; only the page calls notFound() (notFound() in generateMetadata renders the
 // error boundary instead of the 404 route under OpenNext).

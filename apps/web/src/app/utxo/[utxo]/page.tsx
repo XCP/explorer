@@ -17,8 +17,8 @@ import { AssetArt } from "@/features/assets/components/asset-art";
 import { UtxoTabs } from "@/features/utxos/components/utxo-tabs";
 import { commas, short, timeAgo } from "@/lib/format";
 
-export const revalidate = 60;
-export const generateStaticParams = () => [];
+// Kept dynamic: UTXO pages are high-cardinality, mostly single-visit lookups
+// that would churn R2 incremental cache writes on one-off crawler hits.
 
 // The UTXO page — the asset page's anatomy (SectionHeader → .mag plate + factcard → DetailTabs) at
 // output scale: what rides on this exact Bitcoin output, who controls it, and its attach→move→detach

@@ -3,8 +3,12 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import {
   FIRST_YEAR,
+  SINGLE_YEAR_ACTIVITY_SQL,
+  SINGLE_YEAR_NEWCOMERS_SQL,
   YEAR_STATS_DETAIL_SQL,
   YEARS_CATALOG,
+  singleYearActivity,
+  singleYearNewcomers,
   toOhlc,
   yearActivityLedger,
   yearBurn,
@@ -194,6 +198,58 @@ test("year protocol counts seek events through the exact block-time window", asy
   assert.ok(plan.filter((detail) => detail.includes("idx_issuances_block")).length >= 2);
   assert.equal(
     plan.some((detail) => detail.startsWith("SCAN sends") || detail.startsWith("SCAN issuances")),
+    false,
+  );
+  raw.close();
+});
+
+test("single-year activity and newcomers seek transactions by block_index and source_id without scanning", async () => {
+  const raw = new DatabaseSync(":memory:");
+  raw.exec(`
+    CREATE TABLE blocks(block_index INTEGER PRIMARY KEY, block_time INTEGER);
+    CREATE INDEX idx_blocks_time ON blocks(block_time,block_index);
+    CREATE TABLE transactions(tx_index INTEGER PRIMARY KEY, block_index INTEGER, block_time INTEGER, source_id INTEGER);
+    CREATE INDEX idx_transactions_block ON transactions(block_index, tx_index);
+    CREATE INDEX idx_transactions_source ON transactions(source_id, block_index DESC, tx_index DESC);
+    INSERT INTO blocks VALUES (90, ${yearStart(2025) + 100}), (100, ${yearStart(2026) + 10}), (101, ${yearStart(2026) + 20});
+    INSERT INTO transactions VALUES
+      (1, 90, ${yearStart(2025) + 100}, 10),
+      (2, 100, ${yearStart(2026) + 10}, 10),
+      (3, 100, ${yearStart(2026) + 10}, 20),
+      (4, 101, ${yearStart(2026) + 20}, 20),
+      (5, 101, ${yearStart(2026) + 20}, 30);
+  `);
+  const db = d1(raw);
+  const start = yearStart(2026);
+  const end = yearEnd(2026);
+  assert.deepEqual({ ...(await singleYearActivity(db, start, end)) }, { transactions: 4, actors: 3 });
+  assert.deepEqual({ ...(await singleYearNewcomers(db, start, end)) }, { newcomers: 2 });
+  assert.deepEqual(
+    { ...(await singleYearActivity(db, yearStart(2030), yearEnd(2030))) },
+    { transactions: 0, actors: 0 },
+  );
+  assert.deepEqual({ ...(await singleYearNewcomers(db, yearStart(2030), yearEnd(2030))) }, { newcomers: 0 });
+
+  const actPlan = raw
+    .prepare(`EXPLAIN QUERY PLAN ${SINGLE_YEAR_ACTIVITY_SQL}`)
+    .all(start, end)
+    .map((r) => String(r.detail));
+  assert.ok(actPlan.some((d) => d.includes("idx_blocks_time")));
+  assert.ok(actPlan.some((d) => d.includes("idx_transactions_block")));
+  assert.equal(
+    actPlan.some((d) => d.startsWith("SCAN transactions")),
+    false,
+  );
+
+  const newPlan = raw
+    .prepare(`EXPLAIN QUERY PLAN ${SINGLE_YEAR_NEWCOMERS_SQL}`)
+    .all(start, end)
+    .map((r) => String(r.detail));
+  assert.ok(newPlan.some((d) => d.includes("idx_blocks_time")));
+  assert.ok(newPlan.some((d) => d.includes("idx_transactions_block")));
+  assert.ok(newPlan.some((d) => d.includes("idx_transactions_source")));
+  assert.equal(
+    newPlan.some((d) => d.startsWith("SCAN transactions")),
     false,
   );
   raw.close();
