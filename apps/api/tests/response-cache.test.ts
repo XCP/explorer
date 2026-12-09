@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { bindReadReplicaSession, primaryDatabase } from "#api/db";
 import { cached, claimCacheRefresh, retryD1CacheWrite, type Ctx } from "#api/read/respond";
 
 class Statement {
@@ -116,6 +117,47 @@ test("cache coordination reads the primary instead of a stale route replica", as
   assert.equal(response.headers.get("x-d1-cache"), "HIT");
   assert.equal(await response.text(), `{"source":"primary"}`);
   assert.equal(routeReads, 0);
+  primary.sqlite.close();
+  replica.sqlite.close();
+});
+
+test("primaryDatabase upgrades a D1DatabaseSession that lacks withSession back to first-primary", async () => {
+  const future = Math.floor(Date.now() / 1000) + 1_000;
+  const primary = cacheDatabase([["shared", `{"source":"primary"}`, future]]);
+  const replica = cacheDatabase([]);
+  const modes: string[] = [];
+  let replicaReads = 0;
+
+  // Real Cloudflare D1DatabaseSession instances only expose prepare/batch — never withSession.
+  const replicaSession = {
+    prepare(sql: string) {
+      replicaReads += 1;
+      return replica.db.prepare(sql);
+    },
+  } as unknown as D1Database;
+  const primarySession = {
+    prepare: (sql: string) => primary.db.prepare(sql),
+  } as unknown as D1Database;
+  const rootDb = {
+    prepare: (sql: string) => replica.db.prepare(sql),
+    withSession(mode: string) {
+      modes.push(mode);
+      return mode === "first-primary" ? primarySession : replicaSession;
+    },
+  } as unknown as D1Database;
+
+  const routeDb = bindReadReplicaSession(rootDb);
+  assert.equal("withSession" in routeDb, false);
+  assert.equal(primaryDatabase(routeDb), primarySession);
+
+  const response = await cached(fakeContext(routeDb, []), "shared", { ttl: 100 }, async () => {
+    routeDb.prepare(`SELECT 1`);
+    return { source: "producer" };
+  });
+  assert.equal(response.headers.get("x-d1-cache"), "HIT");
+  assert.equal(await response.text(), `{"source":"primary"}`);
+  assert.equal(replicaReads, 0);
+  assert.deepEqual(modes, ["first-unconstrained", "first-primary", "first-primary"]);
   primary.sqlite.close();
   replica.sqlite.close();
 });

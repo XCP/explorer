@@ -16,6 +16,30 @@ export const one = <T>(db: D1Database, sql: string, ...binds: unknown[]): Promis
     .bind(...binds)
     .first<T>();
 
+type SessionCapableDatabase = {
+  withSession?: (mode?: string) => unknown;
+};
+
+// D1Database.withSession() returns a D1DatabaseSession that does NOT expose withSession().
+// Track the originating D1Database per session so route handlers can still open a "first-primary"
+// session for cache coordination and fresh-asset lookups after the /v2/* read-replica middleware runs.
+const sessionOrigins = new WeakMap<object, D1Database>();
+
+export function bindReadReplicaSession(db: D1Database): D1Database {
+  const root = sessionOrigins.get(db) ?? db;
+  const capable = root as unknown as SessionCapableDatabase;
+  if (typeof capable.withSession !== "function") return db;
+  const session = capable.withSession("first-unconstrained") as D1Database;
+  sessionOrigins.set(session, root);
+  return session;
+}
+
+export function primaryDatabase(db: D1Database): D1Database {
+  const root = sessionOrigins.get(db) ?? db;
+  const capable = root as unknown as SessionCapableDatabase;
+  return typeof capable.withSession === "function" ? (capable.withSession("first-primary") as D1Database) : root;
+}
+
 export function isD1Overloaded(error: unknown): boolean {
   return (
     error instanceof Error &&

@@ -3,6 +3,7 @@
  *  parse → query (queries/assets.ts owns the SQL) → respond. The BigInt supply derivation and the
  *  config-driven scoring composition are business logic and live here; every DB statement is a query fn. */
 import type { AssetDetail, AssetActivityMonth, RatingsOverview } from "@xcp/shared/assets";
+import { primaryDatabase } from "#api/db";
 import { fetchExternalMetadata } from "#api/integrations/external-metadata";
 import { limitAssetListMiss } from "#api/http/rate-budget";
 import { router, J, lim, off, round, cached } from "#api/read/respond";
@@ -72,10 +73,9 @@ assets.get("/v2/assets", async (c) => {
   } as const;
   const rejected = await limitAssetListMiss(c, filter);
   if (rejected) return rejected;
-  // Discovery must reflect a just-committed issuance. Prefer the primary D1 session here because the
-  // root router's unconstrained replica can legitimately lag the canonical issuance projection.
-  const session = c.env.CORE_DB as unknown as { withSession?: (mode?: string) => D1Database };
-  const primary = typeof session.withSession === "function" ? session.withSession("first-primary") : c.env.CORE_DB;
+  // Discovery must reflect a just-committed issuance. Upgrade to a primary D1 session via the
+  // underlying binding because the root router's unconstrained replica can lag new issuances.
+  const primary = primaryDatabase(c.env.CORE_DB);
   const rows = await listCoreAssets(primary, filter);
   return J(c, { result: rows, next_offset: rows.length === lim(c) ? off(c) + lim(c) : null });
 });
@@ -91,8 +91,7 @@ assets.get("/v2/featured", async (c) => {
 
 assets.get("/v2/assets/:asset", async (c) => {
   const a = c.req.param("asset");
-  const session = c.env.CORE_DB as unknown as { withSession?: (mode?: string) => D1Database };
-  const primary = typeof session.withSession === "function" ? session.withSession("first-primary") : c.env.CORE_DB;
+  const primary = primaryDatabase(c.env.CORE_DB);
   let r = await getCoreAsset(primary, a);
   if (!r) {
     // XCP and BTC are native assets with no issuance row. XCP supply = proof-of-burn minus all XCP
@@ -146,7 +145,7 @@ assets.get("/v2/assets/:asset", async (c) => {
     // so a null here is either a genuine miss or a transient empty read (a D1 hiccup, or a read landing mid
     // full-reindex when `assets` is being rebuilt). A retry confirms real absence, so we only ever emit — and
     // let the web cache — a 404 for an asset that truly isn't there.
-    r = await getCoreAsset(c.env.CORE_DB, a);
+    r = await getCoreAsset(primary, a);
     if (!r) return c.json({ error: "Asset not found" }, 404);
   }
   // These reads are independent — run them concurrently (wall-time = slowest, not the sum;

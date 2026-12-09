@@ -1,6 +1,7 @@
 /** API Worker composition root: bindings, route modules, error boundary, and cron dispatch. */
 import { Hono } from "hono";
 import { admin } from "#api/admin";
+import { bindReadReplicaSession } from "#api/db";
 import type { Env } from "#api/env";
 export type { Env } from "#api/env";
 import { describeHttpError, requestId } from "#api/http/errors";
@@ -40,10 +41,11 @@ app.use("*", async (c, next) => {
 app.use("*", requestTelemetry);
 app.use("/v2/*", observePublicReadBudget);
 
-// Replica-local, stale-tolerant reads. Cache writes still route to the primary.
+// Replica-local, stale-tolerant reads. Cache coordination and fresh-asset lookups recover the
+// underlying binding via primaryDatabase() so "first-primary" upgrades still work on sessions.
 app.use("/v2/*", async (c, next) => {
-  const db = c.env.CORE_DB as unknown as { withSession?: (mode?: string) => D1Database };
-  if (typeof db.withSession === "function") c.env = { ...c.env, CORE_DB: db.withSession("first-unconstrained") };
+  const session = bindReadReplicaSession(c.env.CORE_DB);
+  if (session !== c.env.CORE_DB) c.env = { ...c.env, CORE_DB: session };
   await next();
 });
 

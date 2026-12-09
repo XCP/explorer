@@ -7,7 +7,7 @@ import { Hono } from "hono";
 import type { Context } from "hono";
 import type { Env } from "#api/env";
 import { boundedInteger } from "#api/http/numbers";
-import { isD1Overloaded } from "#api/db";
+import { isD1Overloaded, primaryDatabase } from "#api/db";
 
 export type ReadApp = Hono<{ Bindings: Env }>;
 export type Ctx = Context<{ Bindings: Env }>;
@@ -23,11 +23,6 @@ export const J = (c: Ctx, body: unknown, ttl = 30) =>
 
 const CACHE_REFRESH_LEASE_SECONDS = 60;
 const CACHE_WRITE_RETRY_DELAYS_MS = [250, 750, 2_000, 4_000] as const;
-
-function primaryCacheDatabase(db: D1Database): D1Database {
-  const session = db as unknown as { withSession?: (mode: string) => D1Database };
-  return typeof session.withSession === "function" ? session.withSession("first-primary") : db;
-}
 
 /** Atomically elect one stale-cache request to refresh while every contender serves the existing body. */
 export async function claimCacheRefresh(
@@ -95,7 +90,7 @@ export async function cached(
   const { ttl, edge = Math.min(ttl, 30), swr = ttl, staleKey, durableWrite = false } = opts;
   // Public query producers keep using the replica-local database from the route context. Cache rows
   // and their refresh lease use the primary so every colo observes one global coordination point.
-  const cacheDb = primaryCacheDatabase(c.env.CORE_DB);
+  const cacheDb = primaryDatabase(c.env.CORE_DB);
   const now = Math.floor(Date.now() / 1000);
   const send = (body: string, ctype = "application/json", maxAge = edge) =>
     c.body(body, 200, {
