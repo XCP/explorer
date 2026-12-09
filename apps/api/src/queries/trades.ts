@@ -187,23 +187,45 @@ export function ringCandidates(
   );
 }
 
-/** Per-venue totals for headers/tiles. */
+/**
+ * Per-venue totals for headers/tiles.
+ *
+ * Materializes the tiny low_quality=1 asset set once (~100 rows) into asset/currency/bundle-leg
+ * lookup sets so SQLite checks Bloom filters instead of joining asset_signals/asset_dictionary and
+ * running a correlated EXISTS(trade_legs) twice per trade row across the full ledger.
+ */
+export function tradeVenueStatsSql(includeLowQuality = false): string {
+  const isLowQuality = `(asset_lowq.asset_id IS NOT NULL
+    OR currency_lowq.currency IS NOT NULL
+    OR COALESCE(trade.sale_class,'') LIKE 'scam_%'
+    OR leg_lowq.trade_ref IS NOT NULL)`;
+  return `WITH lowq_assets AS MATERIALIZED (
+      SELECT asset_id FROM asset_signals WHERE low_quality=1
+    ), lowq_currencies AS MATERIALIZED (
+      SELECT dictionary.asset currency
+      FROM lowq_assets lowq
+      CROSS JOIN asset_dictionary dictionary ON dictionary.asset_id=lowq.asset_id
+    ), lowq_leg_trades AS MATERIALIZED (
+      SELECT DISTINCT leg.venue, leg.trade_ref
+      FROM lowq_assets lowq
+      CROSS JOIN trade_legs leg ON leg.asset_id=lowq.asset_id
+    )
+    SELECT trade.venue, COUNT(*) trades, COUNT(DISTINCT trade.asset_id) assets,
+           MAX(trade.block_time) last_time,
+           SUM(CASE WHEN trade.buyer_id IS NOT NULL AND trade.buyer_id=trade.seller_id
+                 THEN NULL ELSE trade.usd_value END) usd_known,
+           SUM(CASE WHEN trade.usd_value IS NULL THEN 1 ELSE 0 END) usd_unpriced_trades,
+           ${includeLowQuality ? `SUM(CASE WHEN ${isLowQuality} THEN 1 ELSE 0 END)` : "0"} low_quality_trades
+      FROM trades trade
+      LEFT JOIN lowq_assets asset_lowq ON asset_lowq.asset_id=trade.asset_id
+      LEFT JOIN lowq_currencies currency_lowq ON currency_lowq.currency=trade.currency
+      LEFT JOIN lowq_leg_trades leg_lowq ON leg_lowq.venue=trade.venue AND leg_lowq.trade_ref=trade.ref
+      ${includeLowQuality ? "" : `WHERE NOT ${isLowQuality}`}
+     GROUP BY trade.venue`;
+}
+
 export function tradeVenueStats(db: D1Database, includeLowQuality = false): Promise<TradeVenueStats[]> {
-  return q<TradeVenueStats>(
-    db,
-    `SELECT trade.venue, COUNT(*) trades, COUNT(DISTINCT trade.asset_id) assets,
-            MAX(trade.block_time) last_time,
-            SUM(CASE WHEN trade.buyer_id IS NOT NULL AND trade.buyer_id=trade.seller_id
-                  THEN NULL ELSE trade.usd_value END) usd_known,
-            SUM(CASE WHEN trade.usd_value IS NULL THEN 1 ELSE 0 END) usd_unpriced_trades,
-            SUM(CASE WHEN ${QUALITY} THEN 1 ELSE 0 END) low_quality_trades
-       FROM trades trade
-       LEFT JOIN asset_signals asset_signal ON asset_signal.asset_id=trade.asset_id
-       LEFT JOIN asset_dictionary currency_asset ON currency_asset.asset=trade.currency
-       LEFT JOIN asset_signals currency_signal ON currency_signal.asset_id=currency_asset.asset_id
-       ${includeLowQuality ? "" : `WHERE NOT ${QUALITY}`}
-       GROUP BY trade.venue`,
-  );
+  return q<TradeVenueStats>(db, tradeVenueStatsSql(includeLowQuality));
 }
 
 /** A bundle sale's legs plus, for OTC, the admission evidence behind the trade. */

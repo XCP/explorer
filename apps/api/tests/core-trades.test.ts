@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import {
@@ -11,7 +11,7 @@ import {
   coreDexTradesSql,
   emblemTradesSql,
 } from "#api/indexer/trades";
-import { listTrades, tradeVenueStats } from "#api/queries/trades";
+import { listTrades, tradeVenueStats, tradeVenueStatsSql } from "#api/queries/trades";
 
 class Statement {
   private values: unknown[] = [];
@@ -418,5 +418,70 @@ test("trade signal triggers tolerate repeated assets inside a parent upsert", ()
       .all()
       .map((row) => ({ ...row })),
     [{ asset_id: 7 }],
+  );
+});
+
+test("tradeVenueStats filters all four low-quality paths and seeks lowq sets via covering indexes", async () => {
+  const db = new DatabaseSync(":memory:");
+  for (const name of readdirSync("migrations-core")
+    .filter((f) => f.endsWith(".sql"))
+    .sort()) {
+    db.exec(readFileSync(`migrations-core/${name}`, "utf8"));
+  }
+  db.exec(`
+    INSERT INTO asset_dictionary(asset_id,asset) VALUES (101,'GOOD'),(102,'BADASSET'),(103,'BADCURR'),(104,'BADLEG');
+    INSERT INTO asset_signals(asset_id,low_quality) VALUES (101,0),(102,1),(103,1),(104,1);
+    INSERT INTO trades(venue,ref,asset_id,block_time,block_index,quantity,currency,total,usd_value,buyer_id,seller_id,sale_class) VALUES
+      ('dex','clean',101,100,10,1,'XCP',10,100,1,2,'single'),
+      ('dex','bad-asset',102,101,10,1,'XCP',10,50,1,2,'single'),
+      ('dex','bad-curr',101,102,10,1,'BADCURR',10,40,1,2,'single'),
+      ('dex','scam',101,103,10,1,'XCP',10,30,1,2,'scam_empty'),
+      ('dex','bad-bundle',101,104,10,1,'XCP',10,20,1,2,'bundle');
+    INSERT INTO trade_legs(venue,trade_ref,leg_index,asset_id,quantity) VALUES ('dex','bad-bundle',0,104,1);
+  `);
+
+  assert.deepEqual(
+    (await tradeVenueStats(d1(db), false)).map((row) => ({ ...row })),
+    [
+      {
+        venue: "dex",
+        trades: 1,
+        assets: 1,
+        last_time: 100,
+        usd_known: 100,
+        usd_unpriced_trades: 0,
+        low_quality_trades: 0,
+      },
+    ],
+  );
+  assert.deepEqual(
+    (await tradeVenueStats(d1(db), true)).map((row) => ({ ...row })),
+    [
+      {
+        venue: "dex",
+        trades: 5,
+        assets: 2,
+        last_time: 104,
+        usd_known: 240,
+        usd_unpriced_trades: 0,
+        low_quality_trades: 4,
+      },
+    ],
+  );
+
+  const plan = (db.prepare(`EXPLAIN QUERY PLAN ${tradeVenueStatsSql(false)}`).all() as { detail: string }[]).map(
+    (row) => row.detail,
+  );
+  assert.ok(
+    plan.some((line) => line.includes("SEARCH leg USING COVERING INDEX idx_trade_legs_asset (asset_id=?)")),
+    `expected covering index seek on trade_legs, got:\n${plan.join("\n")}`,
+  );
+  assert.ok(
+    !plan.some((line) => line.includes("CORRELATED")),
+    `expected no correlated EXISTS per trade row, got:\n${plan.join("\n")}`,
+  );
+  assert.ok(
+    !plan.some((line) => line.includes("SCAN dictionary")),
+    `expected PK lookup on asset_dictionary, not full scan, got:\n${plan.join("\n")}`,
   );
 });

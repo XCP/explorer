@@ -80,7 +80,7 @@ trades.get("/v2/trades/stats", (c) => {
     cached(
       c,
       `trades:stats:${includeLowQuality ? "all" : "clean"}`,
-      { ttl: 21_600, swr: 86_400 },
+      { ttl: 21_600, swr: 604_800, singleFlight: true, durableWrite: true },
       async (): Promise<Envelope<TradeVenueStats[]>> => ({
         result: await tradeVenueStats(c.env.CORE_DB, includeLowQuality),
       }),
