@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import type { Env } from "#api/env";
 import {
+  VAULTS_CACHE_KEY,
+  refreshVaultsCache,
   vaultSummary,
   vaultSalesByClass,
   vaultTopSoldAssets,
@@ -26,6 +29,10 @@ class Statement {
   }
   async first<T>() {
     return (this.db.prepare(this.sql).get(...this.values) as T | undefined) ?? null;
+  }
+  async run() {
+    const info = this.db.prepare(this.sql).run(...this.values);
+    return { meta: { changes: Number(info.changes) } };
   }
 }
 const d1 = (db: DatabaseSync): D1Database =>
@@ -93,4 +100,13 @@ test("compact vault dashboard derives custody, participants, and market activity
   assert.deepEqual({ ...(await vaultTopFunders(dbBinding))[0] }, { address: "funder", vaults: 1 });
   assert.deepEqual({ ...(await vaultTopCrackers(dbBinding))[0] }, { address: "cracker", vaults: 1 });
   assert.deepEqual(await vaultSalesActivity(dbBinding), [{ t: 1609459200, v: 120 }]);
+
+  db.exec(
+    `CREATE TABLE cache(key TEXT PRIMARY KEY,body TEXT NOT NULL,ctype TEXT NOT NULL,expires_at INTEGER NOT NULL,refreshing_until INTEGER NOT NULL DEFAULT 0);`,
+  );
+  const env = { CORE_DB: dbBinding } as Env;
+  assert.deepEqual(await refreshVaultsCache(env, { pauseMs: 0, retryOverload: false }), { refreshed: true });
+  assert.deepEqual(await refreshVaultsCache(env, { pauseMs: 0, retryOverload: false }), { refreshed: false });
+  db.prepare(`UPDATE cache SET expires_at=? WHERE key=?`).run(Math.floor(Date.now() / 1000) + 60, VAULTS_CACHE_KEY);
+  assert.deepEqual(await refreshVaultsCache(env, { pauseMs: 0, retryOverload: false }), { refreshed: true });
 });

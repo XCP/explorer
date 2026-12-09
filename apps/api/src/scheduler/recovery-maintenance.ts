@@ -3,6 +3,7 @@ import { runCoreAddressSignalsStep } from "#api/indexer/core-address-signals";
 import { maybeRefreshAddressReputations } from "#api/indexer/address-reputation";
 import { maybeBuildGraph } from "#api/indexer/graph";
 import { refreshCollectionCandidates } from "#api/queries/candidates";
+import { refreshVaultsCache } from "#api/queries/vaults";
 import { reconcileRecoveryAttempts } from "#api/recovery/attempts";
 import { reclassifyRecoveryOutputs } from "#api/recovery/reclassify";
 import { scanRecoveryTransactions } from "#api/recovery/scanner";
@@ -24,6 +25,9 @@ export async function runRecoveryMaintenance(env: Env): Promise<boolean> {
       // the multi-million-row aggregate inline and trips D1's per-window overload breaker.
       const candidates = await runScheduledJob("refreshCollectionCandidates", () => refreshCollectionCandidates(env));
       if (candidates?.refreshed) return;
+      // Proactively warm /v2/vaults every ~5h so its 7-query Emblem overview never runs cold on HTTP.
+      const vaults = await runScheduledJob("refreshVaultsCache", () => refreshVaultsCache(env));
+      if (vaults?.refreshed) return;
       // Classifier upgrades are rare and R2-backed. Give their bounded queue first use of the recovery
       // invocation so a slow, unrelated CORE_DB projection cannot delay newly proven Bitcoin outputs.
       await runScheduledJob("reclassifyRecoveryOutputs", () => reclassifyRecoveryOutputs(env, 50));
