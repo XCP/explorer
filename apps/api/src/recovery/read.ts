@@ -8,6 +8,7 @@ import { allocateRecoveryFeeAddress, legacyFeeScriptsHex, RecoveryFeeKeyError } 
 import { parseRecoveryTransaction, type RecoveryTransactionOutput } from "#api/recovery/raw-transaction";
 import { requestAddressReverification } from "#api/recovery/verify";
 import type { Context } from "hono";
+import { edgeCache } from "#api/read/edge-cache";
 import { mapWithLimit } from "#api/lib/net";
 
 interface RecoveryOutputRow {
@@ -139,6 +140,8 @@ async function recoveryFeeOutputs(
 }
 
 export const recoveryRead = new Hono<{ Bindings: Env }>();
+
+recoveryRead.use("*", edgeCache);
 
 recoveryRead.use("/addresses/*", async (c, next) => {
   await next();

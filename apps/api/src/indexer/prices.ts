@@ -939,9 +939,10 @@ export const PRUNE_XCP_USD_SQL = `DELETE FROM prices
         AND recent.source='counterparty' AND recent.venue='market'))
   )`;
 
-async function upsertPrices(db: D1Database, rows: PriceWrite[]) {
+async function upsertPrices(db: D1Database, rows: PriceWrite[]): Promise<number> {
+  let written = 0;
   for (let i = 0; i < rows.length; i += 100) {
-    await db.batch(
+    const results = await db.batch(
       rows.slice(i, i + 100).map((row) =>
         db
           .prepare(
@@ -972,7 +973,9 @@ async function upsertPrices(db: D1Database, rows: PriceWrite[]) {
           ),
       ),
     );
+    for (const result of results) written += Number(result.meta?.changes ?? result.meta?.rows_written ?? 0);
   }
+  return written;
 }
 
 // One Coinbase window: [[time, low, high, open, close, volume], ...] (close = index 4).
@@ -984,6 +987,7 @@ async function cbWindow(product: string, start: number, end: number) {
 export async function crawlPrices(env: Env): Promise<Record<string, unknown>> {
   const now = Math.floor(Date.now() / 1000);
   const out: Record<string, unknown> = {};
+  let coinbaseChanged = 0;
 
   for (const [cur, cfg] of Object.entries(COINS)) {
     let cursor = (await getCoreStateInt(env.CORE_DB, `prices_cur_${cur}`)) || cfg.start;
@@ -1009,7 +1013,7 @@ export async function crawlPrices(env: Env): Promise<Record<string, unknown>> {
           derivationDepth: 0,
           selectionReason: "primary_daily_close",
         }));
-        await upsertPrices(env.CORE_DB, prices);
+        coinbaseChanged += await upsertPrices(env.CORE_DB, prices);
         filled += rows.length;
       }
       cursor = end;
@@ -1059,15 +1063,28 @@ export async function crawlPrices(env: Env): Promise<Record<string, unknown>> {
     xcp_usd_pruned: xcpUsdPrune.meta.rows_written ?? 0,
   };
 
+  const derivedPricesChanged =
+    (observedUsdUpsert.meta.changes ?? observedUsdUpsert.meta.rows_written ?? 0) +
+    (observedUsdPrune.meta.changes ?? observedUsdPrune.meta.rows_written ?? 0) +
+    (burnXcpUsdUpsert.meta.changes ?? burnXcpUsdUpsert.meta.rows_written ?? 0) +
+    (burnXcpUsdPrune.meta.changes ?? burnXcpUsdPrune.meta.rows_written ?? 0) +
+    (zaifXcpUsdUpsert.meta.changes ?? zaifXcpUsdUpsert.meta.rows_written ?? 0) +
+    (zaifXcpUsdPrune.meta.changes ?? zaifXcpUsdPrune.meta.rows_written ?? 0) +
+    (xcpUsdUpsert.meta.changes ?? xcpUsdUpsert.meta.rows_written ?? 0) +
+    (thinXcpUsdUpsert.meta.changes ?? thinXcpUsdUpsert.meta.rows_written ?? 0) +
+    (xcpUsdPrune.meta.changes ?? xcpUsdPrune.meta.rows_written ?? 0);
+  const pricesChanged = coinbaseChanged + derivedPricesChanged;
+  out.prices_changed = pricesChanged;
+
   const c = await env.CORE_DB.prepare(
     `SELECT currency, COUNT(*) n, MIN(day) lo, MAX(day) hi FROM prices GROUP BY currency`,
   ).all();
-  // Calendar changes can correct any historical day, so schedule exactly one bounded full reconciliation.
-  // Between daily refreshes the monotonic cursor prices only newly appended trades and then stays caught up.
-  await setCoreState(env.CORE_DB, "usd_cur", 0);
-  // Force a new health snapshot only after that reconciliation reaches the tip; the prior snapshot describes
-  // the calendar version that was just superseded.
-  await setCoreState(env.CORE_DB, "pricing_health_day", 0);
+  // Only schedule a full trade-USD reconciliation when calendar rows actually changed;
+  // resetting usd_cur unconditionally rescans the entire trades table daily even when prices were idle.
+  if (pricesChanged > 0) {
+    await setCoreState(env.CORE_DB, "usd_cur", 0);
+    await setCoreState(env.CORE_DB, "pricing_health_day", 0);
+  }
   out.calendar = c.results ?? [];
   return out;
 }

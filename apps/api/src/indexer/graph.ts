@@ -53,11 +53,9 @@ const K_BUILD = "graph_build_i"; // cursor into the build-op list
 const K_GENERATION = "graph_build_generation";
 const K_SCORED_BLOCK = "graph_rebuilt_block"; // last completed score pass
 const K_EDGES_BLOCK = "graph_edges_built_block"; // last completed full edge rebuild
-const K_SCORE_LEASE = "graph_score_lease"; // unix seconds; guards the single-invocation score pass
 
 const WEEK_BLOCKS = 1008; // ~7 days — the score cadence (seeds + ranks move weekly)
 const EDGE_REBUILD_BLOCKS = 8064; // ~8 weeks — full edge refresh; the 12-year topology drifts slowly
-const SCORE_LEASE_SECONDS = 600;
 
 const getState = async (db: D1Database, key: string): Promise<string | null> =>
   (await db.prepare(`SELECT value FROM core_state WHERE key=?`).bind(key).first<{ value: string }>())?.value ?? null;
@@ -600,30 +598,22 @@ async function advanceGraph(
   }
 
   if (phase === "score") {
-    // The pass takes minutes and the cron ticks every two: a coarse lease keeps invocations from stacking.
-    const now = Math.floor(Date.now() / 1000);
-    const lease = int(await getState(env.CORE_DB, K_SCORE_LEASE), 0);
-    if (now - lease < SCORE_LEASE_SECONDS) return { phase: "score", done: false, note: "score pass in progress" };
-    await setState(env.CORE_DB, K_SCORE_LEASE, now);
-    try {
-      const targetRevision = int(await getState(db, "graph_diff_revision"), 0);
-      const publishedRevision = int(await getState(db, "graph_edge_revision"), 0);
-      const score = await runScorePass(env, generation, differential ? targetRevision || publishedRevision : undefined);
-      await db.batch([
-        ...(targetRevision
-          ? [
-              setCoreStateStatement(db, K_EDGES_BLOCK, int(await getState(db, "graph_diff_tip"), 0)),
-              setCoreStateStatement(db, "graph_diff_revision", 0),
-              db.prepare("DELETE FROM core_state WHERE key='graph_processing_epoch'"),
-            ]
-          : []),
-        setCoreStateStatement(db, K_SCORED_BLOCK, await graphTip(env)),
-        setCoreStateStatement(db, K_PHASE, "done"),
-      ]);
-      return { phase: "score", done: true, score, note: "scores published to signals" };
-    } finally {
-      await setState(env.CORE_DB, K_SCORE_LEASE, 0);
-    }
+    // Atomic graph_job_retry_after lease in buildGraphTrust already serializes the score pass.
+    const targetRevision = int(await getState(db, "graph_diff_revision"), 0);
+    const publishedRevision = int(await getState(db, "graph_edge_revision"), 0);
+    const score = await runScorePass(env, generation, differential ? targetRevision || publishedRevision : undefined);
+    await db.batch([
+      ...(targetRevision
+        ? [
+            setCoreStateStatement(db, K_EDGES_BLOCK, int(await getState(db, "graph_diff_tip"), 0)),
+            setCoreStateStatement(db, "graph_diff_revision", 0),
+            db.prepare("DELETE FROM core_state WHERE key='graph_processing_epoch'"),
+          ]
+        : []),
+      setCoreStateStatement(db, K_SCORED_BLOCK, await graphTip(env)),
+      setCoreStateStatement(db, K_PHASE, "done"),
+    ]);
+    return { phase: "score", done: true, score, note: "scores published to signals" };
   }
 
   return { phase: "done", done: true, note: "already built; POST with reset=1 to rebuild" };

@@ -19,9 +19,15 @@ import type {
   SendRow,
 } from "@xcp/shared/records";
 import type { AssetRow, AssetSignalsRow } from "#api/storage-types";
-import type { AssetAccounting } from "#api/queries/asset-accounting";
 import { one, q } from "#api/db";
 import { collectionMembershipPrioritySql } from "#api/indexer/collection-membership";
+
+export interface AssetAccounting {
+  holder_count: number;
+  supply: string | null;
+  burned: string | null;
+  escrow: string | null;
+}
 
 export interface CoreAssetListFilter {
   query?: string;

@@ -132,16 +132,71 @@ function actionRow(e: MempoolEvent, display: Map<string, AssetDisplay>): Mempool
 // Fetch a mempool events feed from the node and normalize it to action rows. parseCounterpartyJson keeps
 // >2^53 integer quantities exact. Best-effort: any failure (timeout, non-2xx, parse error) yields [] so a
 // mempool hiccup never 5xxs a page that embeds it.
+async function fetchActionsStrict(c: Ctx, path: string): Promise<MempoolActionRow[]> {
+  const j = await counterpartyJson<{ result?: MempoolEvent[] }>(c.env.COUNTERPARTY_API_BASE, path, {
+    timeoutMs: 8_000,
+    maxRetries: 0,
+    malformedRetries: 0,
+  });
+  const kept = (j.result ?? []).filter((e) => ACTION_EVENTS.has(e.event));
+  const display = await assetDisplayByName(c, kept);
+  return kept.map((e) => actionRow(e, display));
+}
+
 async function fetchActions(c: Ctx, path: string): Promise<MempoolActionRow[]> {
   try {
-    const j = await counterpartyJson<{ result?: MempoolEvent[] }>(c.env.COUNTERPARTY_API_BASE, path, {
-      timeoutMs: 8_000,
-      maxRetries: 0,
-      malformedRetries: 0,
-    });
-    const kept = (j.result ?? []).filter((e) => ACTION_EVENTS.has(e.event));
-    const display = await assetDisplayByName(c, kept);
-    return kept.map((e) => actionRow(e, display));
+    return await fetchActionsStrict(c, path);
+  } catch {
+    return [];
+  }
+}
+
+const MEMPOOL_SNAPSHOT_TTL = 10;
+let inFlightMempoolSnapshot: Promise<MempoolActionRow[]> | null = null;
+
+/**
+ * Share one 10s per-colo snapshot of `/mempool/events?limit=500` across protocol, asset, and dispenser
+ * mempool routes so asset page loads do not amplify upstream Counterparty + D1 display-fact lookups.
+ * Uses the request's own zone origin (caches.default ignores synthetic hosts) and never caches errors.
+ */
+export async function sharedMempoolEvents(c: Ctx): Promise<MempoolActionRow[]> {
+  const cache = typeof caches !== "undefined" ? caches.default : undefined;
+  const cacheKey = cache ? new Request(new URL("/v2/mempool?__snapshot=500", c.req.url)) : null;
+  if (cache && cacheKey) {
+    const hit = await cache.match(cacheKey).catch(() => undefined);
+    if (hit) {
+      try {
+        return (await hit.json()) as MempoolActionRow[];
+      } catch {
+        /* fall through to fresh fetch */
+      }
+    }
+  }
+  if (!inFlightMempoolSnapshot) {
+    inFlightMempoolSnapshot = fetchActionsStrict(c, `/mempool/events?limit=500`)
+      .then((rows) => {
+        if (cache && cacheKey) {
+          const response = new Response(JSON.stringify(rows), {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "cache-control": `public, max-age=${MEMPOOL_SNAPSHOT_TTL}`,
+            },
+          });
+          try {
+            c.executionCtx.waitUntil(cache.put(cacheKey, response));
+          } catch {
+            /* no executionCtx in local/tests */
+          }
+        }
+        return rows;
+      })
+      .finally(() => {
+        inFlightMempoolSnapshot = null;
+      });
+  }
+  try {
+    return await inFlightMempoolSnapshot;
   } catch {
     return [];
   }
@@ -160,9 +215,10 @@ export const mempool = router();
 
 // Protocol-wide feed. ?event=OPEN_ORDER narrows to one event kind (exact, case-sensitive event name).
 mempool.get("/v2/mempool", async (c) => {
-  const rows = await fetchActions(c, `/mempool/events?limit=200`);
+  const rows = await sharedMempoolEvents(c);
   const ev = c.req.query("event");
-  return J(c, envelope(ev ? rows.filter((r) => r.event === ev) : rows), 10);
+  const filtered = ev ? rows.filter((r) => r.event === ev) : rows;
+  return J(c, envelope(filtered.slice(0, 200)), 10);
 });
 
 mempool.get("/v2/addresses/:address/mempool", async (c) => {
@@ -171,11 +227,11 @@ mempool.get("/v2/addresses/:address/mempool", async (c) => {
   return J(c, envelope(rows), 10);
 });
 
-// No per-asset mempool route on the node — fetch the whole feed and filter (case-insensitive on either the
-// asset symbol or its longname, both matched against the upper-cased path segment).
+// No per-asset mempool route on the node — filter the shared 10s snapshot (case-insensitive on either
+// the asset symbol or its longname, both matched against the upper-cased path segment).
 mempool.get("/v2/assets/:asset/mempool", async (c) => {
   const asset = c.req.param("asset").toUpperCase();
-  const rows = await fetchActions(c, `/mempool/events?limit=500`);
+  const rows = await sharedMempoolEvents(c);
   const hit = rows.filter(
     (r) => (r.asset ?? "").toUpperCase() === asset || (r.asset_longname ?? "").toUpperCase() === asset,
   );
@@ -185,7 +241,7 @@ mempool.get("/v2/assets/:asset/mempool", async (c) => {
 // Pending purchases against one dispenser — DISPENSE rows whose dispenser_tx_hash matches the path.
 mempool.get("/v2/dispensers/:tx_hash/mempool", async (c) => {
   const dispenser = c.req.param("tx_hash");
-  const rows = await fetchActions(c, `/mempool/events?limit=500`);
+  const rows = await sharedMempoolEvents(c);
   const hit = rows.filter((r) => r.event === "DISPENSE" && r.dispenser_tx_hash === dispenser);
   return J(c, envelope(hit), 10);
 });

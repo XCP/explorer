@@ -77,7 +77,14 @@ const maybeRebuildTags = (env: Env) =>
     }
   });
 
-const maybeCrawlPrices = (env: Env) => runCoreBlockGated(env.CORE_DB, "prices_synced_blk", 144, () => crawlPrices(env));
+const maybeCrawlPrices = (env: Env) =>
+  runCoreBlockGated(
+    env.CORE_DB,
+    "prices_synced_blk",
+    144,
+    () => crawlPrices(env),
+    (result) => result.BTC_err === undefined && result.ETH_err === undefined,
+  );
 
 const maybeCrawlSpotPrices = (env: Env) =>
   blockGatedProviderJob(env, "spot_prices_synced_blk", 1, () => crawlSpotPrices(env));

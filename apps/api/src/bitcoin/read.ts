@@ -10,8 +10,11 @@ import type {
 import type { Env } from "#api/env";
 import { q, one } from "#api/db";
 import { boundedInteger } from "#api/http/numbers";
+import { edgeCache } from "#api/read/edge-cache";
 
 export const bitcoinRead = new Hono<{ Bindings: Env }>();
+
+bitcoinRead.use("*", edgeCache);
 
 bitcoinRead.get("/v2/bitcoin/status", async (c) => {
   const [state, blocks, balances] = await Promise.all([
