@@ -8,10 +8,17 @@ import { Stat } from "@/components/ui/card";
 import { TagMembers } from "@/components/tag-members";
 import { commas, compact } from "@/lib/format";
 
-const loadTag = cache(async (tag: string): Promise<TagDetail | null> => {
+export const revalidate = 300;
+export const generateStaticParams = () => [];
+
+// Request limit=1000 so SSR and <TagMembers> share one cached full-tag aggregation instead of
+// triggering separate limit=50 (SSR) and limit=1000 (client) aggregations on every pageview.
+const loadTag = cache(async (tag: string): Promise<Envelope<TagDetail> | null> => {
   try {
-    const envelope = await getJson<Envelope<TagDetail>>(`/v2/tags/${encodeURIComponent(tag)}`, { revalidate: 300 });
-    return envelope.result ?? null;
+    const envelope = await getJson<Envelope<TagDetail>>(`/v2/tags/${encodeURIComponent(tag)}?limit=1000`, {
+      revalidate: 300,
+    });
+    return envelope.result ? envelope : null;
   } catch (error) {
     if (error instanceof NotFoundError) return null;
     throw error;
@@ -51,7 +58,8 @@ const usd = (value: number) => (value > 0 ? `$${compact(value)}` : "—");
 
 export async function generateMetadata({ params }: { params: Promise<{ tag: string }> }): Promise<Metadata> {
   const { tag } = await params;
-  const [detail, collection] = await Promise.all([loadTag(tag), loadCollection(tag)]);
+  const [tagEnvelope, collection] = await Promise.all([loadTag(tag), loadCollection(tag)]);
+  const detail = tagEnvelope?.result;
   if (!detail) return { title: "Not found" };
   const members =
     detail.entity_type === "asset" ? `${commas(detail.n_assets)} assets` : `${commas(detail.n_addresses)} addresses`;
@@ -62,8 +70,12 @@ export async function generateMetadata({ params }: { params: Promise<{ tag: stri
 
 export default async function TagPage({ params }: { params: Promise<{ tag: string }> }) {
   const { tag } = await params;
-  const [detail, collection, makeup] = await Promise.all([loadTag(tag), loadCollection(tag), loadHolderMakeup(tag)]);
+  const [tagEnvelope, collection] = await Promise.all([loadTag(tag), loadCollection(tag)]);
+  const detail = tagEnvelope?.result;
   if (!detail) notFound();
+  // Only fetch collection holder-makeup when a collection profile actually exists — avoids hitting
+  // the collection endpoint for plain tags and 404 routes.
+  const makeup = collection ? await loadHolderMakeup(tag) : null;
   const isAsset = detail.entity_type === "asset";
   const personaCount = (key: string) => makeup?.personas.find((row) => row.persona === key)?.holders ?? 0;
   const playerCount = ["creator", "collector", "trader", "merchant"].reduce((sum, k) => sum + personaCount(k), 0);
@@ -191,7 +203,7 @@ export default async function TagPage({ params }: { params: Promise<{ tag: strin
       )}
 
       {isAsset ? (
-        <TagMembers tag={detail.tag} />
+        <TagMembers tag={detail.tag} initialDetail={detail} initialNextOffset={tagEnvelope.next_offset ?? null} />
       ) : (
         <p className="text-sm text-zinc-400">
           This is an address tag — {commas(detail.n_addresses)} addresses carry it. Address-member listings live on the

@@ -9,6 +9,9 @@ import { RecordTable } from "@/features/records/components/record-table";
 import { type Col, txCell, addrCell } from "@/features/records/cells";
 import { commas, short, ts } from "@/lib/format";
 
+export const revalidate = 60;
+export const generateStaticParams = () => [];
+
 // Returns null on 404; only the page calls notFound() (notFound() in generateMetadata renders the
 // error boundary instead of the 404 route under OpenNext).
 async function loadBlock(n: string): Promise<BlockDetail | null> {

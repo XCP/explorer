@@ -2,7 +2,7 @@
 import { useState } from "react";
 import type { Route } from "next";
 import Link from "next/link";
-import type { TagMemberRow } from "@xcp/shared/tags";
+import type { TagDetail, TagMemberRow } from "@xcp/shared/tags";
 import { useTag } from "@/lib/hooks";
 import { Card } from "@/components/ui/card";
 import { SecondaryButton } from "@/components/ui/buttons";
@@ -49,11 +49,24 @@ const VALUE: Record<string, (r: TagMemberRow) => number> = {
   realized: (r) => r.max_realized_usd,
 };
 
-export function TagMembers({ tag }: { tag: string }) {
+export function TagMembers({
+  tag,
+  initialDetail,
+  initialNextOffset = null,
+}: {
+  tag: string;
+  initialDetail?: TagDetail;
+  initialNextOffset?: number | null;
+}) {
   const [offset, setOffset] = useState(0);
   const [view, setView] = useState<"table" | "cards">("table");
   const [sort, setSort] = useState<SortState | undefined>();
-  const { detail, nextOffset, error, isLoading } = useTag(tag, offset, PAGE);
+  const useInitial = offset === 0 && initialDetail !== undefined;
+  const fetched = useTag(tag, offset, PAGE, !useInitial);
+  const detail = useInitial ? initialDetail : fetched.detail;
+  const nextOffset = useInitial ? initialNextOffset : fetched.nextOffset;
+  const error = useInitial ? undefined : fetched.error;
+  const isLoading = useInitial ? false : fetched.isLoading;
   const rows = [...(detail?.members ?? [])];
   if (sort) {
     const value = VALUE[sort.key] ?? VALUE.rating;

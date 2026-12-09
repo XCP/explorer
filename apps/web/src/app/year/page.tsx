@@ -8,6 +8,8 @@ import { FULL_BLEED } from "@/components/section-header";
 import { YearSparkNav, usdShort } from "@/features/years/components/year-charts";
 import { commas } from "@/lib/format";
 
+export const revalidate = 3600;
+
 // The yearbook's cover — /year is the table of contents for /year/[year]. Same design system as
 // the chapters (the .yr world: Big Shoulders numerals, kickers, bands), reading top-to-bottom as
 // the whole arc: every spread is one year, its editorial title, its records, and three numbers.

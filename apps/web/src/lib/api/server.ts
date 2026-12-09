@@ -17,18 +17,11 @@ export class NotFoundError extends Error {
 
 type NextFetchInit = RequestInit & { next?: { revalidate?: number } };
 
-function isTimeout(error: unknown): boolean {
-  return error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
-}
-
-// Production Server Components use the sibling Worker binding. Next dev/build falls back to the public
-// origin when the binding is absent or its local stub has nothing behind it.
+// Production Server Components use the sibling Worker binding. Next dev and `next build`
+// prerendering fall back to the public origin because `initOpenNextCloudflareForDev()` exposes
+// a placeholder service binding stub that returns 503 when no local sibling Worker is running.
 async function serverFetch(url: string, init: NextFetchInit): Promise<Response> {
-  // `next dev` exposes a placeholder service binding with nothing behind it.
-  // Calling it burns the full timeout (twice for metadata + page) and can turn
-  // an ordinary 404 into the error boundary. The real binding exists only in
-  // the deployed production Worker; development uses the public origin.
-  if (process.env.NODE_ENV === "production") {
+  if (process.env.NODE_ENV === "production" && process.env.NEXT_PHASE !== "phase-production-build") {
     let usedBinding = false;
     try {
       // Async context access works in both SSR and SSG. The synchronous form throws while Next is
@@ -36,29 +29,33 @@ async function serverFetch(url: string, init: NextFetchInit): Promise<Response> 
       const binding = (await getCloudflareContext({ async: true })).env.API_WORKER;
       if (binding) {
         usedBinding = true;
-        const response = await binding.fetch(url, { ...init, signal: AbortSignal.timeout(BINDING_TIMEOUT_MS) });
-        if (response.status < 500) return response;
-        // Falling through to the public origin below opens a second
-        // connection; releasing this one first keeps the retry from competing
-        // with the attempt it is replacing.
-        await discard(response);
-        console.error(`serverFetch binding ${url} -> ${response.status}`);
-      } else {
-        console.error(`serverFetch: API_WORKER binding missing for ${url}`);
+        // Service-binding fetch bypasses Next's patched global fetch (so `next.revalidate` is ignored here;
+        // page-level `export const revalidate` controls OpenNext R2 ISR caching instead).
+        const { next: _ignored, ...bindingInit } = init;
+        const response = await binding.fetch(url, {
+          ...bindingInit,
+          signal: AbortSignal.timeout(BINDING_TIMEOUT_MS),
+        });
+        if (response.status >= 500) {
+          // A 5xx (e.g. 503 D1 overload) came from the same API Worker — retrying via public
+          // api.xcp.io would hit the same Worker and double D1 load during an overload.
+          console.error(`serverFetch binding ${url} -> ${response.status}`);
+        }
+        return response;
       }
+      console.error(`serverFetch: API_WORKER binding missing for ${url}`);
     } catch (error) {
       console.error(
         `serverFetch binding threw for ${url}:`,
         error instanceof Error ? `${error.name}: ${error.message}` : String(error),
       );
-      // A service binding invokes this same API Worker directly and without public-network overhead.
-      // If that invocation itself times out, retrying the same work through api.xcp.io merely turns a
-      // five-second outage into the 20-second streamed-page failure captured in the address HAR.
-      if (usedBinding && isTimeout(error)) throw error;
+      // Once the live service binding was actually invoked, never double-send the same failing
+      // request over the public internet back to the same API Worker.
+      if (usedBinding) throw error;
     }
   }
   const fallback = await fetch(url, { ...init, signal: AbortSignal.timeout(ORIGIN_TIMEOUT_MS) });
-  console.error(`serverFetch fallback ${url} -> ${fallback.status}`);
+  if (fallback.status >= 500) console.error(`serverFetch fallback ${url} -> ${fallback.status}`);
   return fallback;
 }
 
@@ -71,7 +68,6 @@ export async function getJson<T>(path: string, options: { revalidate?: number } 
       // (e.g. Cloudflare's block on sibling workers.dev fetches after a binding timeout) is an
       // infrastructure failure — treating it as NotFound turns transient outages into rendered,
       // ISR-cached not-found pages (the /year launch failure mode).
-      await discard(response);
       await discard(response);
       if (response.headers.get("content-type")?.includes("json")) throw new NotFoundError(path);
       throw new ApiResponseError(response.status, `non-API 404 for ${path}`);

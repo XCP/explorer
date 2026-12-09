@@ -5,6 +5,8 @@ import type { Envelope } from "@xcp/shared/envelope";
 import { getJson } from "@/lib/api/server";
 import { commas, timeAgo } from "@/lib/format";
 
+export const revalidate = 3600;
+
 export const metadata: Metadata = {
   title: "Asset Ratings",
   description: "How XCP.io rates the demonstrated market record of Counterparty assets.",

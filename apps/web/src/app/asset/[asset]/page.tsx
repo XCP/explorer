@@ -23,6 +23,9 @@ import { HolderMakeup } from "@/features/assets/components/holder-makeup";
 import { PendingActions } from "@/components/pending-actions";
 import { amount, collectionLabel, commas, compact, short, timeAgo, usdCompact } from "@/lib/format";
 
+export const revalidate = 120;
+export const generateStaticParams = () => [];
+
 // Server-fetch the asset once; service-binding calls are not Next's global fetch, so React cache
 // memoizes the shared generateMetadata + page lookup for this render pass.
 // Returns null on 404 — only the PAGE calls notFound() (notFound() inside generateMetadata renders

@@ -5,6 +5,8 @@ import { getJson, type Envelope } from "@/lib/api/server";
 import { Stat } from "@/components/ui/card";
 import { commas, compact } from "@/lib/format";
 
+export const revalidate = 600;
+
 export const metadata: Metadata = {
   title: "Blocks",
   description:

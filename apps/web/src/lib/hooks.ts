@@ -72,9 +72,9 @@ export function useTags() {
   const { data, error, isLoading } = useSWR<Envelope<TagStatsRow[]>>(apiUrl("/v2/tags"));
   return { rows: data?.result ?? [], error, isLoading };
 }
-export function useTag(tag: string, offset = 0, limit = 50) {
+export function useTag(tag: string, offset = 0, limit = 50, enabled = true) {
   const { data, error, isLoading } = useSWR<Envelope<TagDetail>>(
-    apiUrl(`/v2/tags/${encodeURIComponent(tag)}`, { offset, limit }),
+    enabled ? apiUrl(`/v2/tags/${encodeURIComponent(tag)}`, { offset, limit }) : null,
   );
   return { detail: data?.result, nextOffset: data?.next_offset, error, isLoading };
 }

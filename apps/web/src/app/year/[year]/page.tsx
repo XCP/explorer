@@ -12,6 +12,9 @@ import { YearMonthColumns, YearRows, YearSparkNav, usdShort } from "@/features/y
 import { artUrl, ART_WIDTH } from "@/lib/art";
 import { collectionLabel, commas } from "@/lib/format";
 
+export const revalidate = 3600;
+export const generateStaticParams = () => [];
+
 // The yearbook numerals — loaded only on /year pages; .yr .display consumes the variable.
 const bigShoulders = Big_Shoulders({ weight: "700", subsets: ["latin"], variable: "--font-big-shoulders" });
 

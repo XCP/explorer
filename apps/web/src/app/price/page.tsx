@@ -15,6 +15,8 @@ import { TradingViewPriceChart } from "@/features/price/components/tradingview-p
 import { PriceCandlesChart } from "@/features/price/components/price-candles-chart";
 import { commas } from "@/lib/format";
 
+export const revalidate = 60;
+
 // The XCP price, explained — the asset-page anatomy applied to a number: the plate is the
 // twelve-year chart, the factcards say exactly HOW the number is made and what on-chain evidence
 // stands behind it. The current quote is actionable; the chart remains the reviewed daily record.

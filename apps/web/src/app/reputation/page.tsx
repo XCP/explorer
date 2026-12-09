@@ -5,6 +5,8 @@ import type { Envelope } from "@xcp/shared/envelope";
 import { getJson } from "@/lib/api/server";
 import { commas, timeAgo } from "@/lib/format";
 
+export const revalidate = 3600;
+
 export const metadata: Metadata = {
   title: "Address Reputation",
   description: "How XCP.io summarizes the observed Counterparty track record of user-like Bitcoin addresses.",

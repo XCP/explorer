@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { cache } from "react";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import type { ReputationTiersOverview, ReputationTierMembers } from "@xcp/shared/addresses";
@@ -7,16 +8,22 @@ import { SectionHeader, SectionIdentity, SectionStats } from "@/components/secti
 import { addrCell } from "@/features/records/cells";
 import { commas } from "@/lib/format";
 
+export const revalidate = 300;
+export const generateStaticParams = () => [];
+
 const VALID = new Set(["exceptional", "strong", "established", "limited"]);
+
+const loadReputationTiers = cache(async (): Promise<ReputationTiersOverview | null> => {
+  const env = await getJson<Envelope<ReputationTiersOverview>>("/v2/reputation/tiers", { revalidate: 300 });
+  return env.result ?? null;
+});
 
 export async function generateMetadata({ params }: { params: Promise<{ tier: string }> }): Promise<Metadata> {
   const { tier } = await params;
   const slug = tier.toLowerCase();
   if (!VALID.has(slug)) return { title: "Reputation tier" };
-  const env = await getJson<Envelope<ReputationTiersOverview>>("/v2/reputation/tiers", { revalidate: 300 }).catch(
-    () => null,
-  );
-  const t = env?.result?.tiers.find((x) => x.slug === slug);
+  const overview = await loadReputationTiers().catch(() => null);
+  const t = overview?.tiers.find((x) => x.slug === slug);
   return { title: `${t?.tier ?? slug} reputation`, description: t?.meaning };
 }
 
@@ -35,17 +42,17 @@ export default async function TierPage({ params }: { params: Promise<{ tier: str
   const { tier } = await params;
   const slug = tier.toLowerCase();
   if (!VALID.has(slug)) notFound();
-  const [overviewEnv, membersEnv] = await Promise.all([
-    getJson<Envelope<ReputationTiersOverview>>("/v2/reputation/tiers", { revalidate: 300 }).catch(() => null),
+  const [overview, membersEnv] = await Promise.all([
+    loadReputationTiers(),
     getJson<Envelope<ReputationTierMembers>>(`/v2/reputation/tiers/${slug}?limit=50`, { revalidate: 300 }).catch(
       () => null,
     ),
   ]);
-  const tiersList = overviewEnv?.result?.tiers ?? [];
+  const tiersList = overview?.tiers ?? [];
   const idx = tiersList.findIndex((t) => t.slug === slug);
   const summary = idx >= 0 ? tiersList[idx] : undefined;
   if (!summary) notFound();
-  const total = overviewEnv?.result?.total ?? 0;
+  const total = overview?.total ?? 0;
   const members = membersEnv?.result?.members ?? [];
   const share = total ? ((100 * summary.count) / total).toFixed(1) : "0";
   // cumulative percentile band — the newcomer-legible framing (not the raw cutoff)

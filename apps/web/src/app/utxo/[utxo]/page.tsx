@@ -17,6 +17,9 @@ import { AssetArt } from "@/features/assets/components/asset-art";
 import { UtxoTabs } from "@/features/utxos/components/utxo-tabs";
 import { commas, short, timeAgo } from "@/lib/format";
 
+export const revalidate = 60;
+export const generateStaticParams = () => [];
+
 // The UTXO page — the asset page's anatomy (SectionHeader → .mag plate + factcard → DetailTabs) at
 // output scale: what rides on this exact Bitcoin output, who controls it, and its attach→move→detach
 // life. A UTXO is a transient holder, so the plate shows its CARGO's art — the output has no face of
