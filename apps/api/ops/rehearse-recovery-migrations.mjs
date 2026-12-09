@@ -68,7 +68,10 @@ function assertFinalSchema(database) {
        (SELECT COUNT(*) FROM sqlite_master
          WHERE type='table' AND name='recovery_fee_addresses') fee_address_table,
        (SELECT COUNT(*) FROM pragma_table_info('recovery_attempts')
-         WHERE name IN ('fee_address_id','fee_vout')) attempt_fee_columns`,
+         WHERE name IN ('fee_address_id','fee_vout')) attempt_fee_columns,
+       (SELECT COUNT(*) FROM sqlite_master
+         WHERE type='index'
+           AND name IN ('idx_recovery_outputs_recoverable_stats','idx_recovery_outputs_spent_stats')) stats_indexes`,
   )[0][0];
   assert.deepEqual(schema, {
     output_chain_column: 1,
@@ -79,6 +82,7 @@ function assertFinalSchema(database) {
     settlement_queue_index: 1,
     fee_address_table: 1,
     attempt_fee_columns: 2,
+    stats_indexes: 2,
   });
 }
 

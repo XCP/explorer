@@ -3,6 +3,44 @@ import type { Env } from "#api/env";
 
 const DAY = 86_400;
 
+// Direct PK LEFT JOIN against recovery_protected_transactions (txid is PRIMARY KEY)
+// lets SQLite seek by PK instead of materializing a subquery or running 4x correlated EXISTS per row.
+// INDEXED BY pins the partial covering stats indexes so SQLite never falls back to
+// idx_recovery_outputs_backstop (classification=?) and 500k+ random PK lookups into the 1.2 GB table.
+const STAMP_JOIN = `LEFT JOIN recovery_protected_transactions stamp ON stamp.txid=output.txid AND stamp.protection_kind='stamp'`;
+
+export const RECOVERY_STATS_SUMMARY_SQL = `SELECT COUNT(*) recoverable_outputs,COALESCE(SUM(output.value_sats),0) recoverable_sats,
+    SUM(CASE WHEN stamp.txid IS NOT NULL THEN 1 ELSE 0 END) protected_stamp_outputs,
+    COALESCE(SUM(CASE WHEN stamp.txid IS NOT NULL THEN output.value_sats ELSE 0 END),0) protected_stamp_sats,
+    SUM(CASE WHEN stamp.txid IS NULL THEN 1 ELSE 0 END) unprotected_outputs,
+    COALESCE(SUM(CASE WHEN stamp.txid IS NULL THEN output.value_sats ELSE 0 END),0) unprotected_sats,
+    COUNT(DISTINCT output.recovery_address) recovery_addresses
+   FROM recovery_outputs output INDEXED BY idx_recovery_outputs_recoverable_stats ${STAMP_JOIN}
+  WHERE output.classification='recoverable'`;
+
+export const RECOVERY_STATS_MONTHS_SQL = `SELECT CAST(strftime('%s',output.block_time,'unixepoch','start of month') AS INTEGER) month,
+    SUM(CASE WHEN stamp.txid IS NULL THEN 1 ELSE 0 END) unprotected_outputs,
+    COALESCE(SUM(CASE WHEN stamp.txid IS NULL THEN output.value_sats ELSE 0 END),0) unprotected_sats,
+    SUM(CASE WHEN stamp.txid IS NOT NULL THEN 1 ELSE 0 END) protected_stamp_outputs,
+    COALESCE(SUM(CASE WHEN stamp.txid IS NOT NULL THEN output.value_sats ELSE 0 END),0) protected_stamp_sats
+   FROM recovery_outputs output INDEXED BY idx_recovery_outputs_recoverable_stats ${STAMP_JOIN}
+  WHERE output.classification='recoverable' AND output.block_time IS NOT NULL GROUP BY month ORDER BY month`;
+
+export const RECOVERY_STATS_ADDRESSES_SQL = `SELECT output.recovery_address address,
+    SUM(CASE WHEN stamp.txid IS NULL THEN 1 ELSE 0 END) unprotected_outputs,
+    COALESCE(SUM(CASE WHEN stamp.txid IS NULL THEN output.value_sats ELSE 0 END),0) unprotected_sats,
+    SUM(CASE WHEN stamp.txid IS NOT NULL THEN 1 ELSE 0 END) protected_stamp_outputs,
+    COALESCE(SUM(CASE WHEN stamp.txid IS NOT NULL THEN output.value_sats ELSE 0 END),0) protected_stamp_sats
+   FROM recovery_outputs output INDEXED BY idx_recovery_outputs_recoverable_stats ${STAMP_JOIN}
+  WHERE output.classification='recoverable' AND output.recovery_address IS NOT NULL
+  GROUP BY output.recovery_address ORDER BY unprotected_sats DESC LIMIT 100`;
+
+export const RECOVERY_STATS_SPENT_HEIGHTS_SQL = `SELECT spent_height,COUNT(*) outputs,COUNT(DISTINCT spent_by_txid) spending_transactions,
+        COALESCE(SUM(value_sats),0) gross_sats
+   FROM recovery_outputs INDEXED BY idx_recovery_outputs_spent_stats
+  WHERE classification='spent' AND spent_height IS NOT NULL
+  GROUP BY spent_height ORDER BY spent_height`;
+
 export async function refreshRecoveryStats(env: Env, force = false): Promise<{ refreshed: boolean }> {
   const current = await env.RECOVERY_DB.prepare(
     `SELECT updated_at FROM recovery_stats_snapshot WHERE singleton=1`,
@@ -19,44 +57,15 @@ export async function refreshRecoveryStats(env: Env, force = false): Promise<{ r
     .run();
   if (!claim.meta.changes) return { refreshed: false };
 
-  // Direct PK LEFT JOIN against recovery_protected_transactions (txid is PRIMARY KEY)
-  // lets SQLite seek by PK instead of materializing a subquery or running 4x correlated EXISTS per row.
-  const stampJoin = `LEFT JOIN recovery_protected_transactions stamp ON stamp.txid=output.txid AND stamp.protection_kind='stamp'`;
-  const summary = await env.RECOVERY_DB.prepare(
-    `SELECT COUNT(*) recoverable_outputs,COALESCE(SUM(output.value_sats),0) recoverable_sats,
-        SUM(CASE WHEN stamp.txid IS NOT NULL THEN 1 ELSE 0 END) protected_stamp_outputs,
-        COALESCE(SUM(CASE WHEN stamp.txid IS NOT NULL THEN output.value_sats ELSE 0 END),0) protected_stamp_sats,
-        SUM(CASE WHEN stamp.txid IS NULL THEN 1 ELSE 0 END) unprotected_outputs,
-        COALESCE(SUM(CASE WHEN stamp.txid IS NULL THEN output.value_sats ELSE 0 END),0) unprotected_sats,
-        COUNT(DISTINCT output.recovery_address) recovery_addresses
-       FROM recovery_outputs output ${stampJoin}
-      WHERE output.classification='recoverable'`,
-  ).first<Record<string, number>>();
-  const months = await env.RECOVERY_DB.prepare(
-    `SELECT CAST(strftime('%s',output.block_time,'unixepoch','start of month') AS INTEGER) month,
-        SUM(CASE WHEN stamp.txid IS NULL THEN 1 ELSE 0 END) unprotected_outputs,
-        COALESCE(SUM(CASE WHEN stamp.txid IS NULL THEN output.value_sats ELSE 0 END),0) unprotected_sats,
-        SUM(CASE WHEN stamp.txid IS NOT NULL THEN 1 ELSE 0 END) protected_stamp_outputs,
-        COALESCE(SUM(CASE WHEN stamp.txid IS NOT NULL THEN output.value_sats ELSE 0 END),0) protected_stamp_sats
-       FROM recovery_outputs output ${stampJoin}
-      WHERE output.classification='recoverable' AND output.block_time IS NOT NULL GROUP BY month ORDER BY month`,
-  ).all<Record<string, number>>();
-  const addresses = await env.RECOVERY_DB.prepare(
-    `SELECT output.recovery_address address,
-        SUM(CASE WHEN stamp.txid IS NULL THEN 1 ELSE 0 END) unprotected_outputs,
-        COALESCE(SUM(CASE WHEN stamp.txid IS NULL THEN output.value_sats ELSE 0 END),0) unprotected_sats,
-        SUM(CASE WHEN stamp.txid IS NOT NULL THEN 1 ELSE 0 END) protected_stamp_outputs,
-        COALESCE(SUM(CASE WHEN stamp.txid IS NOT NULL THEN output.value_sats ELSE 0 END),0) protected_stamp_sats
-       FROM recovery_outputs output ${stampJoin}
-      WHERE output.classification='recoverable' AND output.recovery_address IS NOT NULL
-      GROUP BY output.recovery_address ORDER BY unprotected_sats DESC LIMIT 100`,
-  ).all<Record<string, number | string>>();
-  const spentHeights = await env.RECOVERY_DB.prepare(
-    `SELECT spent_height,COUNT(*) outputs,COUNT(DISTINCT spent_by_txid) spending_transactions,
-            COALESCE(SUM(value_sats),0) gross_sats
-       FROM recovery_outputs WHERE classification='spent' AND spent_height IS NOT NULL
-      GROUP BY spent_height ORDER BY spent_height`,
-  ).all<{ spent_height: number; outputs: number; spending_transactions: number; gross_sats: number }>();
+  const summary = await env.RECOVERY_DB.prepare(RECOVERY_STATS_SUMMARY_SQL).first<Record<string, number>>();
+  const months = await env.RECOVERY_DB.prepare(RECOVERY_STATS_MONTHS_SQL).all<Record<string, number>>();
+  const addresses = await env.RECOVERY_DB.prepare(RECOVERY_STATS_ADDRESSES_SQL).all<Record<string, number | string>>();
+  const spentHeights = await env.RECOVERY_DB.prepare(RECOVERY_STATS_SPENT_HEIGHTS_SQL).all<{
+    spent_height: number;
+    outputs: number;
+    spending_transactions: number;
+    gross_sats: number;
+  }>();
   if (!summary) throw new Error("recovery summary query returned no row");
 
   const blockTimes = new Map<number, number>();
