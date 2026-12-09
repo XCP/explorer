@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { chosenCollectorCounts, collectorCandidateSeeds } from "#api/queries/candidates";
+import { CHOSEN_COLLECTOR_COUNTS_SQL, chosenCollectorCounts, collectorCandidateSeeds } from "#api/queries/candidates";
 
 const migrations = readdirSync("migrations-core")
   .filter((name) => name.endsWith(".sql"))
@@ -92,11 +92,36 @@ test("collection candidates aggregate holders before enrichment and retain the c
     ],
   );
 
-  // One JSON bind supports the route's full 150-seed batch without crossing D1's SQL-variable ceiling.
+  // Chunked JSON binds support the route's full 150-seed batch without crossing D1's SQL-variable
+  // ceiling or holding single-threaded D1 for seconds on airdrop seeds.
   const fillerIds = Array.from({ length: 148 }, (_, index) => 1_000_000 + index);
   const chosen = await chosenCollectorCounts(core, [...seeds.map((seed) => seed.asset_id), ...fillerIds]);
   assert.deepEqual(
     chosen.map((row) => ({ ...row })),
     [{ asset_id: seeds[0]!.asset_id, chosen_collectors: 1 }],
   );
+
+  // Every Stage 2 arm must seek by asset_id from target (never full-scan sends, dispenses,
+  // order_matches, or balances).
+  const plan = (
+    db.prepare(`EXPLAIN QUERY PLAN ${CHOSEN_COLLECTOR_COUNTS_SQL}`).all("[1,2]") as { detail: string }[]
+  ).map((row) => row.detail);
+  for (const required of [
+    "SEARCH s USING INDEX idx_sends_asset (asset_id=?)",
+    "SEARCH dis USING INDEX idx_dispenses_asset (asset_id=?)",
+    "SEARCH om USING INDEX idx_order_matches_forward_asset (forward_asset_id=?)",
+    "SEARCH om USING INDEX idx_order_matches_backward_asset (backward_asset_id=?)",
+    "SEARCH b USING INDEX idx_balances_asset_address (asset_id=? AND address_id=?)",
+  ]) {
+    assert.ok(
+      plan.some((line) => line.includes(required)),
+      `Stage 2 plan missing "${required}"; got:\n${plan.join("\n")}`,
+    );
+  }
+  for (const forbidden of ["SCAN s USING", "SCAN dis USING", "SCAN om USING", "SCAN b USING"]) {
+    assert.ok(
+      !plan.some((line) => line.includes(forbidden)),
+      `Stage 2 plan must not full-scan ("${forbidden}"); got:\n${plan.join("\n")}`,
+    );
+  }
 });

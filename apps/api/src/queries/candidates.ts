@@ -88,43 +88,66 @@ export interface ChosenCountRow {
   chosen_collectors: number;
 }
 
-/** Stage 2: collector holders with a CHOSEN acquisition path — any dispense, any DEX match, or a
- *  send from anyone but the asset's single widest-reaching sender. */
-export function chosenCollectorCounts(db: D1Database, assetIds: number[]): Promise<ChosenCountRow[]> {
-  if (assetIds.length === 0) return Promise.resolve([]);
-  const ids = [...new Set(assetIds)];
-  return q<ChosenCountRow>(
-    db,
-    `WITH target(asset_id) AS MATERIALIZED (SELECT CAST(value AS INTEGER) FROM json_each(?)),
-     sender_reach AS (
-       SELECT s.asset_id, s.source_id,
-              ROW_NUMBER() OVER (PARTITION BY s.asset_id ORDER BY COUNT(DISTINCT s.destination_id) DESC) rn
-       FROM sends s JOIN target t ON t.asset_id=s.asset_id
-       GROUP BY s.asset_id, s.source_id
+/** Stage 2 SQL: collector holders with a CHOSEN acquisition path — any dispense, any DEX match, or a
+ *  send from anyone but the asset's single widest-reaching sender.
+ *
+ *  Every arm uses `target t CROSS JOIN <table> INDEXED BY ...` and the outer query drives from
+ *  `acquirers acq CROSS JOIN ...`: without explicit join order, SQLite flips the joins and full-scans
+ *  sends, dispenses, order_matches (twice), and balances. Materializing distinct send_edges once per
+ *  small asset chunk avoids scanning sends twice and eliminates COUNT(DISTINCT) in sender_reach. */
+export const CHOSEN_COLLECTOR_COUNTS_SQL = `WITH target(asset_id) AS MATERIALIZED (SELECT CAST(value AS INTEGER) FROM json_each(?)),
+     send_edges AS MATERIALIZED (
+       SELECT DISTINCT s.asset_id, s.source_id, s.destination_id
+       FROM target t
+       CROSS JOIN sends s INDEXED BY idx_sends_asset ON s.asset_id=t.asset_id
+       WHERE s.destination_id IS NOT NULL
+     ), sender_reach AS (
+       SELECT asset_id, source_id,
+              ROW_NUMBER() OVER (PARTITION BY asset_id ORDER BY COUNT(*) DESC, source_id ASC) rn
+       FROM send_edges
+       GROUP BY asset_id, source_id
      ), top_sender AS MATERIALIZED (
        SELECT asset_id, source_id FROM sender_reach WHERE rn=1
      ), acquirers AS (
-       SELECT s.asset_id, s.destination_id address_id
-       FROM sends s JOIN target t ON t.asset_id=s.asset_id
-       LEFT JOIN top_sender m ON m.asset_id=s.asset_id AND m.source_id=s.source_id
+       SELECT e.asset_id, e.destination_id address_id
+       FROM send_edges e
+       LEFT JOIN top_sender m ON m.asset_id=e.asset_id AND m.source_id=e.source_id
        WHERE m.asset_id IS NULL
        UNION
-       SELECT dis.asset_id, dis.destination_id FROM dispenses dis JOIN target t ON t.asset_id=dis.asset_id
+       SELECT dis.asset_id, dis.destination_id
+       FROM target t
+       CROSS JOIN dispenses dis INDEXED BY idx_dispenses_asset ON dis.asset_id=t.asset_id
        UNION
-       SELECT t.asset_id, om.tx1_address_id FROM order_matches om JOIN target t ON t.asset_id=om.forward_asset_id
-        WHERE om.tx1_address_id IS NOT NULL
+       SELECT t.asset_id, om.tx1_address_id
+       FROM target t
+       CROSS JOIN order_matches om INDEXED BY idx_order_matches_forward_asset ON om.forward_asset_id=t.asset_id
+       WHERE om.tx1_address_id IS NOT NULL
        UNION
-       SELECT t.asset_id, om.tx0_address_id FROM order_matches om JOIN target t ON t.asset_id=om.backward_asset_id
-        WHERE om.tx0_address_id IS NOT NULL
+       SELECT t.asset_id, om.tx0_address_id
+       FROM target t
+       CROSS JOIN order_matches om INDEXED BY idx_order_matches_backward_asset ON om.backward_asset_id=t.asset_id
+       WHERE om.tx0_address_id IS NOT NULL
      )
      SELECT b.asset_id, COUNT(DISTINCT b.address_id) chosen_collectors
      FROM acquirers acq
-     JOIN balances b INDEXED BY idx_balances_asset_address
+     CROSS JOIN address_signals s ON s.address_id=acq.address_id
+     CROSS JOIN balances b INDEXED BY idx_balances_asset_address
        ON b.asset_id=acq.asset_id AND b.address_id=acq.address_id
-     JOIN address_signals s ON s.address_id=b.address_id
-     JOIN address_reputations r ON r.address_id=b.address_id
+     CROSS JOIN address_reputations r ON r.address_id=b.address_id
      WHERE CAST(b.quantity AS INTEGER)>0 AND ${COLLECTOR_PREDICATE}
-     GROUP BY b.asset_id`,
-    JSON.stringify(ids),
-  );
+     GROUP BY b.asset_id`;
+
+const STAGE2_CHUNK_SIZE = 15;
+
+/** Stage 2: collector holders with a CHOSEN acquisition path, chunked sequentially into small asset
+ *  batches so heavy airdrop seeds never hold single-threaded D1 long enough to stall other readers. */
+export async function chosenCollectorCounts(db: D1Database, assetIds: number[]): Promise<ChosenCountRow[]> {
+  if (assetIds.length === 0) return [];
+  const ids = [...new Set(assetIds)];
+  const rows: ChosenCountRow[] = [];
+  for (let offset = 0; offset < ids.length; offset += STAGE2_CHUNK_SIZE) {
+    const chunk = ids.slice(offset, offset + STAGE2_CHUNK_SIZE);
+    rows.push(...(await q<ChosenCountRow>(db, CHOSEN_COLLECTOR_COUNTS_SQL, JSON.stringify(chunk))));
+  }
+  return rows;
 }
