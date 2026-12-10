@@ -16,7 +16,7 @@ class Statement {
   }
   async run() {
     const result = this.db.prepare(this.sql).run(...this.args);
-    return { meta: { rows_written: result.changes } };
+    return { meta: { changes: result.changes, rows_written: result.changes } };
   }
   async first<T>() {
     return (this.db.prepare(this.sql).get(...(this.args as never[])) as T | undefined) ?? null;
@@ -191,5 +191,32 @@ test("a prior-version fallback serves instantly but is never edge-cached", async
   assert.equal(next.headers.get("x-d1-cache"), "HIT");
   assert.equal(next.headers.get("cache-control"), "public, max-age=86400");
   assert.equal(await next.text(), `{"n":2}`);
+  sqlite.close();
+});
+
+test("cold singleFlight misses register with waitUntil and release their lease on failure", async () => {
+  const { sqlite, db } = cacheDatabase([]);
+  const pending: Promise<unknown>[] = [];
+
+  const ok = await cached(fakeContext(db, pending), "cold:ok", { ttl: 100, singleFlight: true }, async () => ({
+    ready: true,
+  }));
+  assert.equal(ok.headers.get("x-d1-cache"), "MISS");
+  assert.equal(pending.length, 1);
+  await Promise.all(pending);
+
+  const failPending: Promise<unknown>[] = [];
+  await assert.rejects(
+    cached(fakeContext(db, failPending), "cold:fail", { ttl: 100, singleFlight: true }, async () => {
+      throw new Error("boom");
+    }),
+    /boom/,
+  );
+  assert.equal(failPending.length, 1);
+  await Promise.all(failPending);
+  const row = sqlite.prepare(`SELECT refreshing_until FROM cache WHERE key='cold:fail'`).get() as {
+    refreshing_until: number;
+  };
+  assert.equal(row.refreshing_until, 0);
   sqlite.close();
 });

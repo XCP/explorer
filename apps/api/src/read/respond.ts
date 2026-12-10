@@ -22,6 +22,8 @@ export const J = (c: Ctx, body: unknown, ttl = 30) =>
   });
 
 const CACHE_REFRESH_LEASE_SECONDS = 60;
+/** Cold singleFlight misses block contenders with 503; keep the lease tight so an evicted worker recovers quickly. */
+const COLD_SINGLE_FLIGHT_LEASE_SECONDS = 45;
 const CACHE_WRITE_RETRY_DELAYS_MS = [250, 750, 2_000, 4_000] as const;
 
 /** Atomically elect one stale-cache request to refresh while every contender serves the existing body. */
@@ -179,7 +181,7 @@ export async function cached(
   }
   let singleFlightLeaseUntil: number | null = null;
   if (opts.singleFlight) {
-    singleFlightLeaseUntil = now + 300;
+    singleFlightLeaseUntil = now + COLD_SINGLE_FLIGHT_LEASE_SECONDS;
     const claim = await cacheDb
       .prepare(
         `INSERT INTO cache(key,body,ctype,expires_at,refreshing_until) VALUES(?,'','application/json',?,?)
@@ -198,10 +200,7 @@ export async function cached(
     }
   }
   const started = Date.now();
-  let body: string;
-  try {
-    body = await write(); // miss / too stale: compute now
-  } catch (error) {
+  const compute = write().catch(async (error: unknown) => {
     if (singleFlightLeaseUntil !== null) {
       await cacheDb
         .prepare(`UPDATE cache SET refreshing_until=0 WHERE key=? AND refreshing_until=?`)
@@ -210,7 +209,20 @@ export async function cached(
         .catch(() => {});
     }
     throw error;
+  });
+  // Keep computing and publishing the cache entry even if the winning caller disconnects mid-query,
+  // so a client abort cannot strand an empty singleFlight placeholder behind a 503 lease.
+  if (singleFlightLeaseUntil !== null) {
+    const ctx = (() => {
+      try {
+        return c.executionCtx;
+      } catch {
+        return null;
+      }
+    })();
+    if (ctx) ctx.waitUntil(compute.catch(() => {}));
   }
+  const body = await compute; // miss / too stale: compute now
   const response = send(body);
   response.headers.set("x-d1-cache", "MISS");
   response.headers.set("server-timing", `producer;dur=${Date.now() - started}`);
