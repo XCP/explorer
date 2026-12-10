@@ -210,6 +210,13 @@ interface AddressSignalRebuild {
   allHeldAssetAddressIds: number[];
 }
 
+type AddressIdentityRow = HolderDependency & { address: string; address_id: number; projected: number };
+
+const IDENTITY_LOOKUP_CHUNK = 90;
+// Batching 10 addresses per D1 call turns a 150-address step from 450 serial round-trips (~60-99s
+// of cross-region RTT) into 32 round-trips while keeping each batch well inside D1 statement limits.
+const REBUILD_BATCH_CHUNK = 10;
+
 async function rebuildCoreAddressSignalsWithChanges(
   db: D1Database,
   addresses: Iterable<string>,
@@ -219,42 +226,63 @@ async function rebuildCoreAddressSignalsWithChanges(
   const unique = [...new Set(addresses)].filter(isBitcoinAddress);
   const holderRelevantAddressIds: number[] = [];
   const allHeldAssetAddressIds: number[] = [];
-  // Keep the small multi-table activity query separate from the large projection UPSERT. Combining them can
-  // exceed D1's compound-SELECT limit, while each address remains independently replay-safe.
-  for (const address of unique) {
-    // The holder-dependency columns ride along on the identity lookup the rebuild already performs,
-    // so knowing whether the fan-out is warranted costs no extra round trip.
-    const identity = await db
+  if (unique.length === 0) return { processed: 0, holderRelevantAddressIds, allHeldAssetAddressIds };
+
+  // The holder-dependency columns ride along on the identity lookup the rebuild already performs,
+  // so knowing whether the fan-out is warranted costs no extra round trip.
+  const identityByAddress = new Map<string, AddressIdentityRow>();
+  for (let index = 0; index < unique.length; index += IDENTITY_LOOKUP_CHUNK) {
+    const chunk = unique.slice(index, index + IDENTITY_LOOKUP_CHUNK);
+    const rows = await db
       .prepare(
-        `SELECT dictionary.address_id,signal.address_id IS NOT NULL projected,
+        `SELECT dictionary.address,dictionary.address_id,signal.address_id IS NOT NULL projected,
                 signal.is_burn,signal.assets_held,signal.survived_assets,signal.dex_trades
          FROM address_dictionary dictionary
          LEFT JOIN address_signals signal ON signal.address_id=dictionary.address_id
-         WHERE dictionary.address=?`,
+         WHERE dictionary.address IN (${chunk.map(() => "?").join(",")})`,
       )
-      .bind(address)
-      .first<HolderDependency & { address_id: number; projected: number }>();
-    if (!identity) continue;
-    // One batch = one Worker subrequest for all seven activity reads. The sequential form cost ~8
-    // subrequests per address, which capped a drain step near 110 addresses before hitting the
-    // 1,000-subrequest invocation limit (and killed the whole maintenance lane when exceeded).
-    const bounds = await db.batch<{ first_block: number | null; last_block: number | null }>(
-      [...ACTIVITY_QUERIES, burnActivityQuery(address)].map((query) => db.prepare(query).bind(identity.address_id)),
+      .bind(...chunk)
+      .all<AddressIdentityRow>();
+    for (const row of rows.results) identityByAddress.set(row.address, row);
+  }
+  const resolved = unique.flatMap((address) => {
+    const identity = identityByAddress.get(address);
+    return identity ? [identity] : [];
+  });
+
+  const queriesPerAddress = ACTIVITY_QUERIES.length + 1;
+  // Keep the small multi-table activity queries separate from the large projection UPSERT. Combining them can
+  // exceed D1's compound-SELECT limit, while each address remains independently replay-safe.
+  for (let index = 0; index < resolved.length; index += REBUILD_BATCH_CHUNK) {
+    const chunk = resolved.slice(index, index + REBUILD_BATCH_CHUNK);
+    const activityStatements = chunk.flatMap((identity) =>
+      [...ACTIVITY_QUERIES, burnActivityQuery(identity.address)].map((query) =>
+        db.prepare(query).bind(identity.address_id),
+      ),
     );
-    const activity = bounds.flatMap((result) => result.results ?? []);
-    const firstBlocks = activity.flatMap((row) => (row.first_block === null ? [] : [row.first_block]));
-    const lastBlocks = activity.flatMap((row) => (row.last_block === null ? [] : [row.last_block]));
-    const firstBlock = firstBlocks.length > 0 ? Math.min(...firstBlocks) : null;
-    const lastBlock = lastBlocks.length > 0 ? Math.max(...lastBlocks) : null;
-    // No RETURNING row means the UPSERT's own change guard rejected the write: nothing moved at all.
-    const changed = await db
-      .prepare(`${UPSERT} RETURNING address_id,${HOLDER_DEPENDENCY_COLUMNS}`)
-      .bind(address, firstBlock, lastBlock)
-      .first<HolderDependency & { address_id: number }>();
-    if (!changed) continue;
-    if (holderDependencyChanged(identity.projected ? identity : null, changed)) {
-      if (!identity.projected || identity.is_burn !== changed.is_burn) allHeldAssetAddressIds.push(changed.address_id);
-      else holderRelevantAddressIds.push(changed.address_id);
+    const bounds = await db.batch<{ first_block: number | null; last_block: number | null }>(activityStatements);
+    const upsertStatements = chunk.map((identity, offset) => {
+      const slice = bounds.slice(offset * queriesPerAddress, (offset + 1) * queriesPerAddress);
+      const activity = slice.flatMap((result) => result.results ?? []);
+      const firstBlocks = activity.flatMap((row) => (row.first_block === null ? [] : [row.first_block]));
+      const lastBlocks = activity.flatMap((row) => (row.last_block === null ? [] : [row.last_block]));
+      const firstBlock = firstBlocks.length > 0 ? Math.min(...firstBlocks) : null;
+      const lastBlock = lastBlocks.length > 0 ? Math.max(...lastBlocks) : null;
+      // No RETURNING row means the UPSERT's own change guard rejected the write: nothing moved at all.
+      return db
+        .prepare(`${UPSERT} RETURNING address_id,${HOLDER_DEPENDENCY_COLUMNS}`)
+        .bind(identity.address, firstBlock, lastBlock);
+    });
+    const upserts = await db.batch<HolderDependency & { address_id: number }>(upsertStatements);
+    for (let offset = 0; offset < chunk.length; offset++) {
+      const identity = chunk[offset]!;
+      const changed = upserts[offset]?.results?.[0] ?? null;
+      if (!changed) continue;
+      if (holderDependencyChanged(identity.projected ? identity : null, changed)) {
+        if (!identity.projected || identity.is_burn !== changed.is_burn)
+          allHeldAssetAddressIds.push(changed.address_id);
+        else holderRelevantAddressIds.push(changed.address_id);
+      }
     }
   }
   return { processed: unique.length, holderRelevantAddressIds, allHeldAssetAddressIds };

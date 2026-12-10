@@ -505,3 +505,64 @@ test("community-only address changes skip small holder sets without suppressing 
     0,
   );
 });
+
+test("multi-address rebuild batches identity, activity, and upsert D1 calls instead of serial round-trips", async () => {
+  const db = new DatabaseSync(":memory:");
+  for (const migration of migrations) db.exec(migration);
+  const addresses: string[] = [];
+  for (let i = 1; i <= 15; i++) {
+    const addr = `1batchAddr${i}`;
+    addresses.push(addr);
+    db.prepare(`INSERT INTO address_dictionary(address_id,address) VALUES(?,?)`).run(i, addr);
+    db.prepare(
+      `INSERT INTO issuances(event_index,tx_index,tx_hash,block_index,issuer_id,asset_id,quantity) VALUES(?,?,randomblob(32),?,?,1,'1')`,
+    ).run(i, i, 100 + i, i);
+  }
+  let roundTrips = 0;
+  const base = d1(db);
+  const countingDb = {
+    prepare(sql: string) {
+      const stmt = base.prepare(sql);
+      const origAll = stmt.all.bind(stmt);
+      const origFirst = stmt.first.bind(stmt);
+      const origRun = stmt.run.bind(stmt);
+      stmt.all = async () => {
+        roundTrips++;
+        return origAll();
+      };
+      stmt.first = async () => {
+        roundTrips++;
+        return origFirst();
+      };
+      stmt.run = async () => {
+        roundTrips++;
+        return origRun();
+      };
+      return stmt;
+    },
+    async batch(items: D1PreparedStatement[]) {
+      // Count one round-trip for the entire batch, not one per contained statement.
+      const before = roundTrips;
+      const results = await base.batch(items);
+      roundTrips = before + 1;
+      return results;
+    },
+  } as unknown as D1Database;
+
+  const processed = await rebuildCoreAddressSignals(countingDb, [...addresses, "1missingAddr"]);
+  assert.equal(processed, 16);
+  // 1 identity IN lookup + 2 activity batches (10 + 5) + 2 upsert batches (10 + 5) = 5 round-trips (was 45).
+  assert.equal(roundTrips, 5);
+  const rows = db
+    .prepare(`SELECT address_id,first_block,last_block,assets_issued FROM address_signals ORDER BY address_id`)
+    .all() as Array<{
+    address_id: number;
+    first_block: number;
+    last_block: number;
+    assets_issued: number;
+  }>;
+  assert.equal(rows.length, 15);
+  assert.deepEqual({ ...rows[0] }, { address_id: 1, first_block: 101, last_block: 101, assets_issued: 1 });
+  assert.deepEqual({ ...rows[14] }, { address_id: 15, first_block: 115, last_block: 115, assets_issued: 1 });
+  db.close();
+});
