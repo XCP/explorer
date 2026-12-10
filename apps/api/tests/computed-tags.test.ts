@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { Env } from "#api/env";
-import { buildTags, buildTagsScoped } from "#api/indexer/tags";
+import { buildTags, buildTagsScoped, buildTagsStep } from "#api/indexer/tags";
 
 const migrations = readdirSync("migrations-core")
   .filter((name) => name.endsWith(".sql"))
@@ -177,5 +177,65 @@ test("computed tag rules use partial and vault indexes instead of full-table sca
   assert.match(
     plan(`SELECT asset_id FROM assets WHERE first_issuance_block_index<470436 AND first_issuance_block_index<367561`),
     /idx_assets_first_issuance_early/,
+  );
+});
+
+test("buildTagsStep checkpoints progress across bounded chunks and converges cleanly", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  for (const migration of migrations) sqlite.exec(migration);
+  sqlite.exec(`
+    INSERT INTO address_dictionary(address) VALUES('trader');
+    INSERT INTO asset_dictionary(asset) VALUES('EARLY');
+    INSERT INTO blocks(block_index,block_hash,block_time) VALUES(900000,zeroblob(32),1);
+    INSERT INTO assets(asset_id,type,first_issuance_block_index)
+      SELECT asset_id,'asset',300000 FROM asset_dictionary WHERE asset='EARLY';
+    INSERT INTO address_signals(address_id,dex_trades,is_btns_user,first_block,last_block)
+      SELECT address_id,120,1,100000,900000 FROM address_dictionary WHERE address='trader';
+    INSERT INTO asset_signals(asset_id,trades,holders)
+      SELECT asset_id,10,60 FROM asset_dictionary WHERE asset='EARLY';
+  `);
+  const env = { CORE_DB: d1(sqlite) } as Env;
+  const cursor = () =>
+    (sqlite.prepare(`SELECT value FROM core_state WHERE key='tag_rule_cursor'`).get() as { value: string } | undefined)
+      ?.value;
+
+  const first = await buildTagsStep(env, 6);
+  assert.equal(first.complete, false);
+  assert.equal(first.cursor, 6);
+  assert.equal(cursor(), "6");
+
+  let steps = 1;
+  let last = first;
+  while (!last.complete && steps < 10) {
+    last = await buildTagsStep(env, 6);
+    steps++;
+  }
+  assert.equal(last.complete, true);
+  assert.equal(last.cursor, 0);
+  assert.equal(cursor(), "0");
+  assert.ok(steps >= 4);
+
+  const tags = sqlite
+    .prepare(
+      `SELECT e.entity_key, t.tag FROM tags t JOIN entity_dictionary e ON e.entity_id=t.entity_id
+       WHERE t.source='computed' ORDER BY e.entity_key, t.tag`,
+    )
+    .all()
+    .map((r) => ({ ...r }));
+  assert.equal(
+    tags.some((r) => r.entity_key === "trader" && r.tag === "frequent_dex_trader"),
+    true,
+  );
+  assert.equal(
+    tags.some((r) => r.entity_key === "trader" && r.tag === "btns_user"),
+    true,
+  );
+  assert.equal(
+    tags.some((r) => r.entity_key === "EARLY" && r.tag === "pre-ethereum"),
+    true,
+  );
+  assert.equal(
+    tags.some((r) => r.entity_key === "EARLY" && r.tag === "broad"),
+    true,
   );
 });

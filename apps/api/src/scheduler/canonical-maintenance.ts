@@ -21,7 +21,7 @@ import { maybeRefreshXcpSupply } from "#api/indexer/xcp-supply";
 import { maybeRefreshAssetActivityOutlook } from "#api/indexer/asset-activity-outlook";
 import { maybeRefreshAssetRatings } from "#api/indexer/asset-rating";
 import { crawlScarceSales } from "#api/indexer/scarce-sales";
-import { buildTags } from "#api/indexer/tags";
+import { buildTagsStep } from "#api/indexer/tags";
 import { crawlTokenscanCollections } from "#api/indexer/tokenscan-collections";
 import { buildTrades } from "#api/indexer/trades";
 import { classifyVaults } from "#api/indexer/vault-contents";
@@ -64,18 +64,33 @@ async function blockGatedProviderJob(
 }
 
 const maybeRebuildTags = (env: Env) =>
-  runCoreBlockGated(env.CORE_DB, "tags_rebuilt_blk", 144, async (tip, previous) => {
-    const stages = [
-      ["tag_rules_completed_blk", buildTags],
-      ["issuer_collections_completed_blk", buildIssuerCollections],
-      ["curated_collections_completed_blk", buildCuratedCollections],
-    ] as const;
-    for (const [key, run] of stages) {
-      if ((await getCoreStateInt(env.CORE_DB, key)) > previous) continue;
-      await run(env);
-      await setCoreState(env.CORE_DB, key, tip);
-    }
-  });
+  runCoreBlockGated(
+    env.CORE_DB,
+    "tags_rebuilt_blk",
+    144,
+    async (tip, previous) => {
+      if ((await getCoreStateInt(env.CORE_DB, "tag_rules_completed_blk")) <= previous) {
+        const step = await buildTagsStep(env, 6);
+        if (!step.complete) {
+          // Clean chunk progress: clear the failure cooldown so the next tick resumes from tag_rule_cursor.
+          await setCoreState(env.CORE_DB, "tags_rebuilt_blk_retry_after", 0);
+          return { complete: false };
+        }
+        await setCoreState(env.CORE_DB, "tag_rules_completed_blk", tip);
+      }
+      const stages = [
+        ["issuer_collections_completed_blk", buildIssuerCollections],
+        ["curated_collections_completed_blk", buildCuratedCollections],
+      ] as const;
+      for (const [key, run] of stages) {
+        if ((await getCoreStateInt(env.CORE_DB, key)) > previous) continue;
+        await run(env);
+        await setCoreState(env.CORE_DB, key, tip);
+      }
+      return { complete: true };
+    },
+    (result) => result.complete,
+  );
 
 const maybeCrawlPrices = (env: Env) =>
   runCoreBlockGated(

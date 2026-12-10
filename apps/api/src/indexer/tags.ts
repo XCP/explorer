@@ -1,9 +1,10 @@
 /** Computed-tag reconciliation. Current matches are upserted before stale matches are removed. */
 import type { Env } from "#api/env";
-import { getCoreStateInt, setCoreStateStatement } from "#api/indexer/core-state";
+import { getCoreStateInt, setCoreState, setCoreStateStatement } from "#api/indexer/core-state";
 
 const ENTITY_ADDR_CURSOR = "entity_dictionary_addr_cursor";
 const ENTITY_ASSET_CURSOR = "entity_dictionary_asset_cursor";
+const TAG_RULE_CURSOR = "tag_rule_cursor";
 
 type Scope = "asset" | "address";
 interface Rule {
@@ -174,13 +175,19 @@ async function reconcileRule(db: D1Database, rule: Rule, keys?: string[]): Promi
     ? `SELECT entity_id FROM entity_dictionary WHERE entity_type=? AND entity_key IN (${placeholders})`
     : null;
   const current = selected ? `${rule.select} INTERSECT ${selected}` : rule.select;
+  // Filter out already-present tags before INSERT so unchanged rules (e.g. 67k pre-cryptopunks)
+  // avoid tens of thousands of no-op conflict writes on every rebuild.
   const write = await db
     .prepare(
       `INSERT INTO tags(entity_id,tag,source)
-      SELECT entity_id,?,'computed' FROM (${current}) WHERE 1
+      SELECT candidate.entity_id,?,'computed' FROM (${current}) candidate
+      WHERE NOT EXISTS (
+        SELECT 1 FROM tags existing
+        WHERE existing.entity_id=candidate.entity_id AND existing.tag=?
+      )
       ON CONFLICT(entity_id,tag) DO NOTHING`,
     )
-    .bind(rule.tag, ...(keys ? [rule.scope, ...keys] : []))
+    .bind(rule.tag, ...(keys ? [rule.scope, ...keys] : []), rule.tag)
     .run();
   await db
     .prepare(
@@ -193,14 +200,37 @@ async function reconcileRule(db: D1Database, rule: Rule, keys?: string[]): Promi
   return write.meta.rows_written ?? 0;
 }
 
-export async function buildTags(env: Env): Promise<Record<string, unknown>> {
+export interface BuildTagsStepResult {
+  complete: boolean;
+  cursor: number;
+  rules: number;
+  total_rules: number;
+  written: number;
+  total_tags?: number;
+}
+
+/**
+ * Checkpointed computed-tag rebuild. Processes at most `maxRules` rules per call using `tag_rule_cursor`
+ * in core_state so scheduled maintenance ticks stay well within Worker wall-time budgets and never
+ * lose progress across invocations.
+ */
+export async function buildTagsStep(env: Env, maxRules = 6): Promise<BuildTagsStepResult> {
   const db = env.CORE_DB;
-  await ensureEntities(db);
-  // Retire the former inbound-peer heuristic; it never represented a coherent identity.
-  await db.prepare(`DELETE FROM tags WHERE source='computed' AND tag='service'`).run();
-  const rules = RULES;
+  const rawCursor = await getCoreStateInt(db, TAG_RULE_CURSOR, 0);
+  const cursor = rawCursor >= 0 && rawCursor < RULES.length ? rawCursor : 0;
+  if (cursor === 0) {
+    await ensureEntities(db);
+    // Retire the former inbound-peer heuristic; it never represented a coherent identity.
+    await db.prepare(`DELETE FROM tags WHERE source='computed' AND tag='service'`).run();
+  }
+  const slice = RULES.slice(cursor, cursor + Math.max(1, maxRules));
   let written = 0;
-  for (const rule of rules) written += await reconcileRule(db, rule);
+  for (const rule of slice) written += await reconcileRule(db, rule);
+  const nextCursor = cursor + slice.length;
+  if (nextCursor < RULES.length) {
+    await setCoreState(db, TAG_RULE_CURSOR, nextCursor);
+    return { complete: false, cursor: nextCursor, rules: slice.length, total_rules: RULES.length, written };
+  }
   await db
     .prepare(
       `INSERT INTO tags(entity_id,tag,source)
@@ -217,8 +247,22 @@ export async function buildTags(env: Env): Promise<Record<string, unknown>> {
       ON entity.entity_type='asset' AND entity.entity_key=item.key WHERE item.kind='grail')`,
     )
     .run();
+  await setCoreState(db, TAG_RULE_CURSOR, 0);
   const total = await db.prepare(`SELECT count(*) count FROM tags`).first<{ count: number }>();
-  return { rules: rules.length, written, total_tags: total?.count ?? 0 };
+  return {
+    complete: true,
+    cursor: 0,
+    rules: RULES.length,
+    total_rules: RULES.length,
+    written,
+    total_tags: total?.count ?? 0,
+  };
+}
+
+export async function buildTags(env: Env): Promise<Record<string, unknown>> {
+  await setCoreState(env.CORE_DB, TAG_RULE_CURSOR, 0);
+  const result = await buildTagsStep(env, RULES.length);
+  return { rules: result.rules, written: result.written, total_tags: result.total_tags ?? 0 };
 }
 
 export async function buildTagsScoped(
