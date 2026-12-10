@@ -1,5 +1,9 @@
 /** Computed-tag reconciliation. Current matches are upserted before stale matches are removed. */
 import type { Env } from "#api/env";
+import { getCoreStateInt, setCoreStateStatement } from "#api/indexer/core-state";
+
+const ENTITY_ADDR_CURSOR = "entity_dictionary_addr_cursor";
+const ENTITY_ASSET_CURSOR = "entity_dictionary_asset_cursor";
 
 type Scope = "asset" | "address";
 interface Rule {
@@ -31,8 +35,11 @@ const RULES: Rule[] = [
   {
     tag: "vault_funder",
     scope: "address",
-    select: `SELECT DISTINCT entity.entity_id FROM sends send
-      JOIN emblem_vaults vault ON vault.btc_address_id=send.destination_address_id
+    // Drive from emblem_vaults (61k rows) into idx_sends_destination_address rather than scanning all sends.
+    select: `SELECT DISTINCT entity.entity_id
+      FROM emblem_vaults vault
+      CROSS JOIN sends send INDEXED BY idx_sends_destination_address
+        ON send.destination_address_id=vault.btc_address_id
       JOIN address_dictionary dictionary ON dictionary.address_id=send.source_address_id
       JOIN entity_dictionary entity ON entity.entity_type='address' AND entity.entity_key=dictionary.address
       WHERE send.source_address_id IS NOT NULL`,
@@ -40,26 +47,27 @@ const RULES: Rule[] = [
   {
     tag: "vault_cracker",
     scope: "address",
-    select: `SELECT DISTINCT entity.entity_id FROM sends send
-      JOIN emblem_vaults vault ON vault.btc_address_id=send.source_address_id
+    // Drive from emblem_vaults into idx_sends_source_address rather than scanning all sends.
+    select: `SELECT DISTINCT entity.entity_id
+      FROM emblem_vaults vault
+      CROSS JOIN sends send INDEXED BY idx_sends_source_address
+        ON send.source_address_id=vault.btc_address_id
       JOIN address_dictionary dictionary ON dictionary.address_id=send.destination_address_id
       JOIN entity_dictionary entity ON entity.entity_type='address' AND entity.entity_key=dictionary.address
       WHERE send.destination_address_id IS NOT NULL`,
   },
-  // The `col>0 AND` half of the threshold rules below is NOT redundant — do not simplify it away.
+  // The leading predicate on threshold rules below is NOT redundant — do not simplify it away.
   //
-  // address_signals carries partial indexes written as `WHERE col > 0`. SQLite only uses a partial
-  // index when it can prove the query's WHERE implies the index's, and that prover is syntactic:
-  // it does not deduce `col >= 20` from `col > 0`, even though every integer satisfying the former
-  // satisfies the latter. So `signal.survived_assets>=1` planned as a full SCAN of all 442,493 rows
-  // while the index sat unused — 23,357,464 rows read over 52 runs for the creator rule alone.
-  // Restating the index predicate verbatim lets the index be chosen; the threshold then applies as
-  // a cheap per-row filter over the far smaller matching set.
-  //
-  // Only the rules whose column actually has a `> 0` partial index carry the extra term. dex_trades,
-  // dispenses, assets_burned and dividends have no such index, so adding it there would be noise.
+  // SQLite only uses a partial index when it can syntactically prove the query's WHERE implies the
+  // index's WHERE predicate (it does not deduce `>= 100` from `>= 10`, or `< 367561` from `< 470436`).
+  // Restating the partial-index predicate verbatim lets SQLite pick the narrow partial index and apply
+  // the tighter threshold over the small matching set.
   { tag: "dex_trader", scope: "address", select: addressSelect("signal.dex_trades>=10") },
-  { tag: "frequent_dex_trader", scope: "address", select: addressSelect("signal.dex_trades>=100") },
+  {
+    tag: "frequent_dex_trader",
+    scope: "address",
+    select: addressSelect("signal.dex_trades>=10 AND signal.dex_trades>=100"),
+  },
   { tag: "collector", scope: "address", select: addressSelect("signal.assets_held>0 AND signal.assets_held>=100") },
   {
     tag: "prolific_collector",
@@ -97,11 +105,20 @@ const RULES: Rule[] = [
   {
     tag: "vaulted",
     scope: "asset",
-    select: assetSelect(`EXISTS(SELECT 1 FROM balances balance JOIN emblem_vaults vault
-      ON vault.btc_address_id=balance.address_id WHERE balance.asset_id=signal.asset_id
-      AND CAST(balance.quantity AS INTEGER)>0)`),
+    // Drive from emblem_vaults into idx_balances_address_asset rather than probing balances per asset_signals row.
+    select: `SELECT DISTINCT entity.entity_id
+      FROM emblem_vaults vault
+      CROSS JOIN balances balance INDEXED BY idx_balances_address_asset
+        ON balance.address_id=vault.btc_address_id AND CAST(balance.quantity AS INTEGER)>0
+      JOIN asset_signals signal ON signal.asset_id=balance.asset_id
+      JOIN asset_dictionary dictionary ON dictionary.asset_id=signal.asset_id
+      JOIN entity_dictionary entity ON entity.entity_type='asset' AND entity.entity_key=dictionary.asset`,
   },
-  { tag: "pre-ethereum", scope: "asset", select: assetRecordSelect("asset.first_issuance_block_index<367561") },
+  {
+    tag: "pre-ethereum",
+    scope: "asset",
+    select: assetRecordSelect("asset.first_issuance_block_index<470436 AND asset.first_issuance_block_index<367561"),
+  },
   {
     tag: "pre-cryptopunks",
     scope: "asset",
@@ -115,13 +132,40 @@ const chunks = <T>(items: T[], size = 800): T[][] => {
   return result;
 };
 
+/** Incrementally sync newly created dictionary rows into entity_dictionary using ID watermarks. */
 async function ensureEntities(db: D1Database): Promise<void> {
-  await db.batch([
-    db.prepare(`INSERT OR IGNORE INTO entity_dictionary(entity_type,entity_key)
-      SELECT 'asset',asset FROM asset_dictionary`),
-    db.prepare(`INSERT OR IGNORE INTO entity_dictionary(entity_type,entity_key)
-      SELECT 'address',address FROM address_dictionary`),
+  const [addrCursor, assetCursor, maxAddrRow, maxAssetRow] = await Promise.all([
+    getCoreStateInt(db, ENTITY_ADDR_CURSOR, 0),
+    getCoreStateInt(db, ENTITY_ASSET_CURSOR, 0),
+    db.prepare(`SELECT COALESCE(MAX(address_id), 0) AS max_id FROM address_dictionary`).first<{ max_id: number }>(),
+    db.prepare(`SELECT COALESCE(MAX(asset_id), 0) AS max_id FROM asset_dictionary`).first<{ max_id: number }>(),
   ]);
+  const maxAddr = Number(maxAddrRow?.max_id ?? 0);
+  const maxAsset = Number(maxAssetRow?.max_id ?? 0);
+  const statements: D1PreparedStatement[] = [];
+  if (maxAsset > assetCursor) {
+    statements.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO entity_dictionary(entity_type,entity_key)
+           SELECT 'asset',asset FROM asset_dictionary WHERE asset_id>?`,
+        )
+        .bind(assetCursor),
+      setCoreStateStatement(db, ENTITY_ASSET_CURSOR, maxAsset),
+    );
+  }
+  if (maxAddr > addrCursor) {
+    statements.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO entity_dictionary(entity_type,entity_key)
+           SELECT 'address',address FROM address_dictionary WHERE address_id>?`,
+        )
+        .bind(addrCursor),
+      setCoreStateStatement(db, ENTITY_ADDR_CURSOR, maxAddr),
+    );
+  }
+  if (statements.length > 0) await db.batch(statements);
 }
 
 async function reconcileRule(db: D1Database, rule: Rule, keys?: string[]): Promise<number> {
@@ -142,9 +186,9 @@ async function reconcileRule(db: D1Database, rule: Rule, keys?: string[]): Promi
     .prepare(
       `DELETE FROM tags WHERE source='computed' AND tag=?
       ${selected ? `AND entity_id IN (${selected})` : ""}
-      AND entity_id NOT IN (${rule.select})`,
+      AND entity_id NOT IN (${current})`,
     )
-    .bind(rule.tag, ...(keys ? [rule.scope, ...keys] : []))
+    .bind(rule.tag, ...(keys ? [rule.scope, ...keys, rule.scope, ...keys] : []))
     .run();
   return write.meta.rows_written ?? 0;
 }

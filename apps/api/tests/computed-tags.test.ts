@@ -103,3 +103,79 @@ test("compact computed tags converge while preserving independently owned tags",
     true,
   );
 });
+
+test("ensureEntities advances dictionary watermarks and picks up newly added rows", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  for (const migration of migrations) sqlite.exec(migration);
+  sqlite.exec(`
+    INSERT INTO address_dictionary(address) VALUES('addr1');
+    INSERT INTO asset_dictionary(asset) VALUES('ASSET1');
+    INSERT INTO address_signals(address_id,is_btns_user,first_block,last_block)
+      SELECT address_id,1,100,200 FROM address_dictionary WHERE address='addr1';
+  `);
+  const env = { CORE_DB: d1(sqlite) } as Env;
+  await buildTags(env);
+
+  const cursor = (key: string) =>
+    (sqlite.prepare(`SELECT value FROM core_state WHERE key=?`).get(key) as { value: string } | undefined)?.value;
+  const maxAddr1 = String(
+    (sqlite.prepare(`SELECT MAX(address_id) m FROM address_dictionary`).get() as { m: number }).m,
+  );
+  const maxAsset1 = String((sqlite.prepare(`SELECT MAX(asset_id) m FROM asset_dictionary`).get() as { m: number }).m);
+  assert.equal(cursor("entity_dictionary_addr_cursor"), maxAddr1);
+  assert.equal(cursor("entity_dictionary_asset_cursor"), maxAsset1);
+
+  sqlite.exec(`
+    INSERT INTO address_dictionary(address) VALUES('addr2');
+    INSERT INTO address_signals(address_id,dividends,first_block,last_block)
+      SELECT address_id,2,100,200 FROM address_dictionary WHERE address='addr2';
+  `);
+  await buildTags(env);
+  const maxAddr2 = String(
+    (sqlite.prepare(`SELECT MAX(address_id) m FROM address_dictionary`).get() as { m: number }).m,
+  );
+  assert.equal(cursor("entity_dictionary_addr_cursor"), maxAddr2);
+  assert.notEqual(maxAddr2, maxAddr1);
+  const hasDivPayer = sqlite
+    .prepare(
+      `SELECT 1 FROM tags t JOIN entity_dictionary e ON e.entity_id=t.entity_id
+       WHERE e.entity_key='addr2' AND t.tag='dividend_payer' AND t.source='computed'`,
+    )
+    .get();
+  assert.ok(hasDivPayer);
+});
+
+test("computed tag rules use partial and vault indexes instead of full-table scans", () => {
+  const sqlite = new DatabaseSync(":memory:");
+  for (const migration of migrations) sqlite.exec(migration);
+  const plan = (sql: string) =>
+    (sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>)
+      .map((row) => row.detail)
+      .join(" | ");
+
+  assert.match(plan(`SELECT address_id FROM address_signals WHERE dex_trades>=10`), /idx_address_signals_dex_trades/);
+  assert.match(
+    plan(`SELECT address_id FROM address_signals WHERE dex_trades>=10 AND dex_trades>=100`),
+    /idx_address_signals_dex_trades/,
+  );
+  assert.match(plan(`SELECT address_id FROM address_signals WHERE dispenses>=5`), /idx_address_signals_dispenses/);
+  assert.match(
+    plan(`SELECT address_id FROM address_signals WHERE assets_burned>=3`),
+    /idx_address_signals_assets_burned/,
+  );
+  assert.match(plan(`SELECT address_id FROM address_signals WHERE dividends>=1`), /idx_address_signals_dividends/);
+  assert.match(plan(`SELECT address_id FROM address_signals WHERE is_btns_user=1`), /idx_address_signals_btns_user/);
+  assert.match(
+    plan(`SELECT address_id FROM address_signals WHERE is_emblem_vault=1`),
+    /idx_address_signals_emblem_vault/,
+  );
+  assert.match(plan(`SELECT asset_id FROM asset_signals WHERE holders>=50`), /idx_asset_signals_broad/);
+  assert.match(
+    plan(`SELECT asset_id FROM asset_signals WHERE last_trade_blk-first_trade_blk>=43800`),
+    /idx_asset_signals_durable/,
+  );
+  assert.match(
+    plan(`SELECT asset_id FROM assets WHERE first_issuance_block_index<470436 AND first_issuance_block_index<367561`),
+    /idx_assets_first_issuance_early/,
+  );
+});
