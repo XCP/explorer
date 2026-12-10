@@ -35,7 +35,10 @@ export const FEE_TIP_PAGE_SIZE = FEE_PAGE_SIZE;
  * Electrs can serve. The cursor makes each unresolvable row cost one request per full cycle instead.
  */
 export const FEE_WALK_CURSOR_KEY = "bitcoin_fees_walk_cursor";
+export const FEE_WALK_RETRY_AFTER_KEY = "bitcoin_fees_walk_retry_after";
 export const FEE_TIP_WATERMARK_KEY = "bitcoin_fees_tip_watermark";
+/** Once a full historical walk completes, wait 24h before re-probing unresolvable segwit witness-hash rows. */
+export const FEE_WALK_COOLDOWN_SECONDS = 86_400;
 
 export async function listMissingBitcoinFees(
   db: D1Database,
@@ -157,6 +160,7 @@ export async function reconcileStagedBitcoinFees(
   env: Pick<Env, "CORE_DB" | "ELECTRS_API_BASE">,
   limit = FEES_PER_RUN,
   fetchFee: FetchTransactionFee = fetchTransactionFee,
+  now = Math.floor(Date.now() / 1_000),
 ): Promise<BitcoinFeeReconciliation> {
   const boundedLimit = Math.min(FEES_PER_RUN, Math.max(1, Math.trunc(limit)));
   const db = env.CORE_DB;
@@ -175,11 +179,17 @@ export async function reconcileStagedBitcoinFees(
   if (watermark !== maxTransactionIndex) await writeCursor(db, FEE_TIP_WATERMARK_KEY, maxTransactionIndex);
 
   let cursor = await readCursor(db, FEE_WALK_CURSOR_KEY);
+  if (cursor === null) {
+    const retryAfter = await readCursor(db, FEE_WALK_RETRY_AFTER_KEY);
+    if (retryAfter !== null && retryAfter > now) return { requested, updated, cursor: null };
+  }
+  let completedCycle = false;
   while (requested < boundedLimit) {
     const pageSize = Math.min(FEE_PAGE_SIZE, boundedLimit - requested);
     const rows = await listMissingBitcoinFees(db, cursor, pageSize);
     if (rows.length === 0) {
       cursor = null;
+      completedCycle = true;
       break;
     }
     requested += rows.length;
@@ -188,9 +198,11 @@ export async function reconcileStagedBitcoinFees(
     if (fees.length > 0) updated += await storeBitcoinFees(db, fees);
     if (rows.length < pageSize) {
       cursor = null;
+      completedCycle = true;
       break;
     }
   }
   await writeCursor(db, FEE_WALK_CURSOR_KEY, cursor);
+  if (completedCycle) await writeCursor(db, FEE_WALK_RETRY_AFTER_KEY, now + FEE_WALK_COOLDOWN_SECONDS);
   return { requested, updated, cursor };
 }

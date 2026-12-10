@@ -5,7 +5,9 @@ import { test } from "node:test";
 import {
   FEE_FETCH_CONCURRENCY,
   FEE_TIP_WATERMARK_KEY,
+  FEE_WALK_COOLDOWN_SECONDS,
   FEE_WALK_CURSOR_KEY,
+  FEE_WALK_RETRY_AFTER_KEY,
   FEES_PER_RUN,
   reconcileStagedBitcoinFees,
   validBitcoinFeeRows,
@@ -89,38 +91,72 @@ const provider = (calls: string[]) => async (_base: string, hash: string) => {
   return index % 2 === 0 ? index * 10 : null;
 };
 
-test("the historical walk resumes from its cursor instead of re-requesting unresolvable rows", async () => {
+test("the historical walk resumes from its cursor and cools down after completing a cycle", async () => {
   const db = seed(12);
   const env = { CORE_DB: d1(db), ELECTRS_API_BASE: "https://electrs.test" };
   const calls: string[] = [];
+  const t0 = 1_700_000_000;
 
-  const first = await reconcileStagedBitcoinFees(env, 4, provider(calls));
+  const first = await reconcileStagedBitcoinFees(env, 4, provider(calls), t0);
   assert.deepEqual(first, { requested: 4, updated: 2, cursor: 9 });
   assert.equal(state(db, FEE_WALK_CURSOR_KEY), "9");
   assert.equal(state(db, FEE_TIP_WATERMARK_KEY), "12");
 
-  const second = await reconcileStagedBitcoinFees(env, 4, provider(calls));
+  const second = await reconcileStagedBitcoinFees(env, 4, provider(calls), t0);
   assert.deepEqual(second, { requested: 4, updated: 2, cursor: 5 });
   assert.deepEqual(
     calls.map((hash) => Number.parseInt(hash, 16)),
     [12, 11, 10, 9, 8, 7, 6, 5],
   );
 
-  const third = await reconcileStagedBitcoinFees(env, 4, provider(calls));
+  const third = await reconcileStagedBitcoinFees(env, 4, provider(calls), t0);
   assert.deepEqual(third, { requested: 4, updated: 2, cursor: 1 });
-  const fourth = await reconcileStagedBitcoinFees(env, 4, provider(calls));
+  const fourth = await reconcileStagedBitcoinFees(env, 4, provider(calls), t0);
   assert.deepEqual(fourth, { requested: 0, updated: 0, cursor: null });
   assert.equal(state(db, FEE_WALK_CURSOR_KEY), null);
+  assert.equal(state(db, FEE_WALK_RETRY_AFTER_KEY), String(t0 + FEE_WALK_COOLDOWN_SECONDS));
   assert.equal(missing(db), 6);
   assert.equal(state(db, "bitcoin_fees_remaining"), "6");
 
-  // A completed cycle restarts at the top; the unresolvable rows cost one request per cycle.
+  // During the cooldown window, unresolvable rows are skipped while new tip transactions still run.
   calls.length = 0;
-  const fifth = await reconcileStagedBitcoinFees(env, 4, provider(calls));
+  const skipped = await reconcileStagedBitcoinFees(env, 4, provider(calls), t0 + 120);
+  assert.deepEqual(skipped, { requested: 0, updated: 0, cursor: null });
+  assert.deepEqual(calls, []);
+
+  // Once the 24h cooldown expires, a completed cycle restarts at the top.
+  const fifth = await reconcileStagedBitcoinFees(env, 4, provider(calls), t0 + FEE_WALK_COOLDOWN_SECONDS);
   assert.deepEqual(fifth, { requested: 4, updated: 0, cursor: 5 });
   assert.deepEqual(
     calls.map((hash) => Number.parseInt(hash, 16)),
     [11, 9, 7, 5],
+  );
+});
+
+test("tip transactions still resolve during historical walk cooldown", async () => {
+  const db = seed(3);
+  const env = { CORE_DB: d1(db), ELECTRS_API_BASE: "https://electrs.test" };
+  const calls: string[] = [];
+  const t0 = 1_700_000_000;
+
+  // One pass completes the full historical walk (3 < 10) and enters cooldown.
+  const first = await reconcileStagedBitcoinFees(env, 10, provider(calls), t0);
+  assert.deepEqual(first, { requested: 3, updated: 1, cursor: null });
+  assert.equal(state(db, FEE_WALK_RETRY_AFTER_KEY), String(t0 + FEE_WALK_COOLDOWN_SECONDS));
+
+  // A new block arrives during cooldown: tip pass fetches only tx 4 without re-probing unresolvable 1 and 3.
+  db.prepare(`INSERT INTO transactions(tx_index,tx_hash,block_index,block_time,supported) VALUES(?,?,?,?,1)`).run(
+    4,
+    Buffer.from(hashOf(4), "hex"),
+    4,
+    2_400,
+  );
+  calls.length = 0;
+  const tipOnly = await reconcileStagedBitcoinFees(env, 10, provider(calls), t0 + 120);
+  assert.deepEqual(tipOnly, { requested: 1, updated: 1, cursor: null });
+  assert.deepEqual(
+    calls.map((hash) => Number.parseInt(hash, 16)),
+    [4],
   );
 });
 

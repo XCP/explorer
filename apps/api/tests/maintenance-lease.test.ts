@@ -90,3 +90,59 @@ test("recovery lease excludes overlapping recovery ticks and fences combined rol
   assert.equal(await withAllMaintenanceLeases(db, async () => {}), true);
   sqlite.close();
 });
+
+test("lease release retries once on transient D1 failure and succeeds", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(`CREATE TABLE core_state(key TEXT PRIMARY KEY,value TEXT NOT NULL)`);
+  let deleteAttempts = 0;
+  const db = {
+    prepare: (sql: string) => {
+      const stmt = new Statement(sqlite, sql);
+      if (sql.startsWith("DELETE FROM core_state")) {
+        const origRun = stmt.run.bind(stmt);
+        stmt.run = async () => {
+          deleteAttempts++;
+          if (deleteAttempts === 1) throw new Error("D1_ERROR: D1 DB is overloaded");
+          return origRun();
+        };
+      }
+      return stmt;
+    },
+  } as unknown as D1Database;
+  assert.equal(await withCanonicalMaintenanceLease(db, async () => {}), true);
+  assert.equal(deleteAttempts, 2);
+  assert.equal(
+    sqlite.prepare(`SELECT COUNT(*) n FROM core_state WHERE key='canonical_maintenance_lease_until'`).get()?.n,
+    0,
+  );
+  sqlite.close();
+});
+
+test("lease release logs and does not throw when D1 stays overloaded", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(`CREATE TABLE core_state(key TEXT PRIMARY KEY,value TEXT NOT NULL)`);
+  let deleteAttempts = 0;
+  const db = {
+    prepare: (sql: string) => {
+      const stmt = new Statement(sqlite, sql);
+      if (sql.startsWith("DELETE FROM core_state")) {
+        stmt.run = async () => {
+          deleteAttempts++;
+          throw new Error("D1_ERROR: D1 DB is overloaded");
+        };
+      }
+      return stmt;
+    },
+  } as unknown as D1Database;
+  const origError = console.error;
+  const logged: unknown[] = [];
+  console.error = (...args: unknown[]) => logged.push(args);
+  try {
+    assert.equal(await withCanonicalMaintenanceLease(db, async () => {}), true);
+  } finally {
+    console.error = origError;
+  }
+  assert.equal(deleteAttempts, 2);
+  assert.equal(logged.length, 1);
+  sqlite.close();
+});

@@ -1,5 +1,35 @@
 const CANONICAL_LEASE_KEY = "canonical_maintenance_lease_until";
 const RECOVERY_LEASE_KEY = "recovery_maintenance_lease_until";
+const LEASE_RELEASE_RETRY_DELAY_MS = 250;
+
+async function releaseCoreStateLease(
+  db: D1Database,
+  leaseKey: string,
+  leaseValue: string,
+  retryDelayMs = LEASE_RELEASE_RETRY_DELAY_MS,
+): Promise<void> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      // A delayed invocation must never release a newer owner's lease.
+      await db.prepare(`DELETE FROM core_state WHERE key=? AND value=?`).bind(leaseKey, leaseValue).run();
+      return;
+    } catch (error) {
+      if (attempt === 0) {
+        if (retryDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        continue;
+      }
+      // The lease carries a TTL expiry backstop, so a transient D1 release failure should not crash the Worker.
+      console.error({
+        event: "maintenance_lease_release_error",
+        lease_key: leaseKey,
+        error:
+          error instanceof Error
+            ? { name: error.name, message: error.message }
+            : { name: "UnknownError", message: String(error) },
+      });
+    }
+  }
+}
 
 /**
  * Run at most one maintenance lane for `leaseKey` at a time. The expiring lease self-recovers
@@ -28,8 +58,7 @@ export async function withCoreStateLease(
     await run();
     return true;
   } finally {
-    // A delayed invocation must never release a newer owner's lease.
-    await db.prepare(`DELETE FROM core_state WHERE key=? AND value=?`).bind(leaseKey, leaseValue).run();
+    await releaseCoreStateLease(db, leaseKey, leaseValue);
   }
 }
 

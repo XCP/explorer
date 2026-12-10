@@ -87,14 +87,16 @@ export default {
   fetch: app.fetch,
   async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) {
     if (event.cron === "1-59/2 * * * *") {
-      ctx.waitUntil(runRecoveryMaintenance(env));
+      ctx.waitUntil(runScheduledJob("runRecoveryMaintenance", () => runRecoveryMaintenance(env)));
       return;
     }
     ctx.waitUntil(
       (async () => {
         // Canonical ingestion has its own D1 lock and always gets the first opportunity to advance.
         const sync = await runScheduledJob("syncCoreEvents", () => syncCoreEvents(env, { maxEvents: 10_000 }));
-        if (sync?.caught_up) await runCanonicalMaintenance(env);
+        if (sync?.caught_up) {
+          await runScheduledJob("runCanonicalMaintenance", () => runCanonicalMaintenance(env));
+        }
       })(),
     );
   },
