@@ -9,12 +9,22 @@ export interface StatsOverview {
   indexed_block: string | null; // indexer cursor (stored as text in indexer_state)
 }
 
+export type CounterpartyProtocolStatus =
+  "compatible" | "upgrade_pending" | "incompatible" | "unknown" | "stale" | "bypassed";
+
+export interface UpstreamProtocolStatus {
+  status: CounterpartyProtocolStatus;
+  required_version: string | null;
+  observed_at: number;
+}
+
 /** GET /v2/status - cheap live heartbeat; never scans the large mirror tables. */
 export interface SyncOverview {
   tip: number | null;
   indexed_block: string | null;
   lag_blocks: number;
   synced: boolean;
+  upstream_protocol?: UpstreamProtocolStatus | null;
 }
 
 /** GET /v2/stats — lifetime network counts + totals (cached). */

@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { HTTPException } from "hono/http-exception";
 import { describeHttpError, requestId } from "#api/http/errors";
+import { CounterpartyProtocolError } from "#api/integrations/counterparty";
 
 test("expected HTTP errors retain their status and safe public message", () => {
   const failure = describeHttpError(new HTTPException(404, { message: "asset not found" }));
@@ -26,6 +27,14 @@ test("D1 capacity errors, including wrapped errors, are retryable", () => {
     assert.equal(failure.publicMessage, "Database temporarily busy");
   }
   assert.equal(describeHttpError(new Error("unrelated failure")).status, 500);
+});
+
+test("Counterparty protocol incompatibility maps to 503 with safe public message", () => {
+  const failure = describeHttpError(new CounterpartyProtocolError("/events", "incompatible", "11.7.0"));
+
+  assert.equal(failure.status, 503);
+  assert.equal(failure.publicMessage, "Counterparty node unavailable due to protocol upgrade");
+  assert.match(failure.internal.message, /incompatible/);
 });
 
 test("request IDs preserve valid upstream correlation and reject unsafe values", () => {

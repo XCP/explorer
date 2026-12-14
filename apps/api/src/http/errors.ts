@@ -1,6 +1,7 @@
 import { HTTPException } from "hono/http-exception";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { isD1Overloaded } from "#api/db";
+import { CounterpartyProtocolError } from "#api/integrations/counterparty";
 
 export interface HttpErrorDescription {
   status: ContentfulStatusCode;
@@ -16,6 +17,9 @@ export function describeHttpError(error: unknown): HttpErrorDescription {
       : { name: "UnknownError", message: String(error) };
 
   if (!expected && isD1Overloaded(error)) return { status: 503, publicMessage: "Database temporarily busy", internal };
+  if (!expected && error instanceof CounterpartyProtocolError) {
+    return { status: 503, publicMessage: "Counterparty node unavailable due to protocol upgrade", internal };
+  }
   return {
     status: expected ? error.status : 500,
     publicMessage: expected ? error.message : "Internal Server Error",

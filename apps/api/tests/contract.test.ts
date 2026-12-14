@@ -269,9 +269,22 @@ test("contract: GET /v2/status - cheap SyncOverview heartbeat", async (t) => {
   const j = await getJson("/v2/status");
   assertShape(
     j.result,
-    { tip: "number|null", indexed_block: "string|null", lag_blocks: "number", synced: "boolean" },
+    {
+      tip: "number|null",
+      indexed_block: "string|null",
+      lag_blocks: "number",
+      synced: "boolean",
+      upstream_protocol: "object|null?",
+    },
     "status.result.",
   );
+  if (j.result.upstream_protocol) {
+    assertShape(
+      j.result.upstream_protocol,
+      { status: "string", required_version: "string|null", observed_at: "number" },
+      "status.result.upstream_protocol.",
+    );
+  }
   assert.ok(!("assets" in j.result), "status must not grow global COUNT(*) fields");
   assert.ok(!("transactions" in j.result), "status must not grow global COUNT(*) fields");
   assert.ok(!("balances" in j.result), "status must not grow global COUNT(*) fields");

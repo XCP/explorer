@@ -1,6 +1,7 @@
 /** Network-wide read surfaces: home summary, daily chart series, lifetime stats, leaderboards. */
 import { router, cached, J } from "#api/read/respond";
 import { boundedInteger } from "#api/http/numbers";
+import { getUpstreamProtocolStatus } from "#api/integrations/counterparty";
 import { leaderboards, type MetricName } from "#api/queries/stats";
 import {
   coreHomeOverview,
@@ -23,7 +24,10 @@ stats.get("/v2/", async (c) =>
 // Live footer/status-strip heartbeat. This intentionally excludes global row counts: D1 Insights showed
 // the old 60-second home query scanning ~5.2m rows per refresh (~20bn rows/week) for counts the heartbeat
 // consumers never render.
-stats.get("/v2/status", async (c) => J(c, { result: await coreSyncOverview(c.env.CORE_DB) }, 15));
+stats.get("/v2/status", async (c) => {
+  const overview = await coreSyncOverview(c.env.CORE_DB);
+  return J(c, { result: overview ? { ...overview, upstream_protocol: getUpstreamProtocolStatus() } : null }, 15);
+});
 
 const CACHED_METRIC_DAYS = new Set([7, 30, 90, 365, 1095, 1826, 3653, 5000]);
 
