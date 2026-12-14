@@ -30,7 +30,7 @@ import { accountDispenseTransactions } from "#api/indexer/dispense-accounting";
 import { dispatch } from "#api/indexer/events/dispatch";
 import { counterpartyJson } from "#api/integrations/counterparty";
 import { createIdentitySet, dictionaryStatements } from "#api/indexer/dictionaries";
-import { rebuildCoreAssetSignals } from "#api/indexer/core-asset-signals";
+import { enqueueCoreAssetSignals } from "#api/indexer/core-asset-signals";
 import { enqueueCoreSupply } from "#api/indexer/asset-supply";
 import { enqueueCoreAddressSignals } from "#api/indexer/core-address-signals";
 import { applyCoreBalanceDeltas } from "#api/indexer/balance-store";
@@ -473,7 +473,7 @@ export async function syncCoreEvents(
         for (const asset of await accountDispenseTransactions(env.CORE_DB, dispenseTxs))
           ctx.identities.assets.add(asset);
         await applyCoreBalanceDeltas(env.CORE_DB, ctx.balDelta, tip - lastIndex < 5 * CHUNK);
-        await rebuildCoreAssetSignals(env.CORE_DB, ctx.identities.assets);
+        await enqueueCoreAssetSignals(env.CORE_DB, ctx.identities.assets);
         await enqueueCoreAddressSignals(env.CORE_DB, ctx.identities.addresses, ctx.identities.assets);
         await enqueueCoreSupply(env.CORE_DB, ctx.supplyDirty);
         lastIndex = slice[slice.length - 1].event_index;

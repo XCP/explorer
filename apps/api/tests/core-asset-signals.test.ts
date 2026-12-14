@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { rebuildCoreAssetSignals, runCoreAssetSignalsStep } from "#api/indexer/core-asset-signals";
+import {
+  enqueueCoreAssetSignals,
+  rebuildCoreAssetSignals,
+  runCoreAssetSignalsStep,
+} from "#api/indexer/core-asset-signals";
 import { coreAssetAccounting, coreAssetSignals } from "#api/queries/core-assets";
 
 const migrations = readdirSync("migrations-core")
@@ -253,5 +257,48 @@ test("trade mutations enqueue and converge the affected asset signal", async () 
       )
       .get()?.clean_realized_usd,
     50,
+  );
+});
+
+test("enqueueCoreAssetSignals stages dirty assets and isolates XCP/BTC from multi-asset batches", async () => {
+  const db = new DatabaseSync(":memory:");
+  for (const migration of migrations) db.exec(migration);
+  db.exec(`
+    INSERT INTO blocks(block_index,block_hash,block_time) VALUES(200,zeroblob(32),1);
+    INSERT INTO address_dictionary(address_id,address) VALUES(10,'holder');
+    INSERT INTO asset_dictionary(asset) VALUES('ALPHA'),('BETA');
+    INSERT INTO assets(asset_id,type,issuer_id,divisible,locked,supply_normalized,first_issuance_block_index)
+      SELECT asset_id,'asset',10,1,0,'100',100 FROM asset_dictionary WHERE asset IN ('XCP','ALPHA','BETA');
+    INSERT INTO balances(balance_id,address_id,asset_id,quantity,updated_event_index)
+      SELECT row_number() OVER (),10,asset_id,'100000000',1
+      FROM asset_dictionary WHERE asset IN ('XCP','ALPHA','BETA');
+  `);
+
+  const core = d1(db);
+  await enqueueCoreAssetSignals(core, ["XCP", "ALPHA", "BETA", "XCP"]);
+  assert.equal(db.prepare(`SELECT COUNT(*) n FROM asset_signal_dirty`).get()?.n, 3);
+
+  const batchSizes: number[] = [];
+  const instrumented = {
+    prepare: (sql: string) => core.prepare(sql),
+    batch: async (stmts: D1PreparedStatement[]) => {
+      batchSizes.push(stmts.length);
+      return core.batch(stmts);
+    },
+  } as unknown as D1Database;
+
+  const result = await runCoreAssetSignalsStep(instrumented, 10);
+  assert.equal(result.processed, 3);
+  assert.equal(db.prepare(`SELECT COUNT(*) n FROM asset_signal_dirty`).get()?.n, 0);
+  // XCP ran solo via .run(), while ALPHA and BETA batched together cleanly.
+  assert.deepEqual(batchSizes, [2]);
+  assert.equal(
+    db
+      .prepare(
+        `SELECT holders FROM asset_signals signal JOIN asset_dictionary dictionary USING(asset_id)
+         WHERE dictionary.asset='XCP'`,
+      )
+      .get()?.holders,
+    1,
   );
 });

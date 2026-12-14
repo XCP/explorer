@@ -173,20 +173,55 @@ WHERE asset_signals.asset_id=(SELECT asset_id FROM identity)
     OR asset_signals.pct_creator_holders IS NOT holding.pct_creator_holders
     OR asset_signals.avg_holder_dex IS NOT holding.avg_holder_dex)`;
 
+// Heavy protocol assets (especially XCP with ~60k holders and ~130k order matches)
+// read >500k rows per UPSERT. Never pack them into a multi-asset D1 batch where
+// combined row reads can exceed D1's 10-second resource ceiling.
+const SOLO_ASSETS = new Set(["XCP", "BTC"]);
+const ASSET_UPSERT_BATCH = 10;
+const ASSET_HOLDER_BATCH = 20;
+
+/** Stage touched assets for asynchronous signal convergence instead of blocking hot event replay. */
+export async function enqueueCoreAssetSignals(db: D1Database, assets: Iterable<string>): Promise<void> {
+  const names = [...new Set(assets)].filter(Boolean);
+  for (let index = 0; index < names.length; index += 90) {
+    const chunk = names.slice(index, index + 90);
+    await db
+      .prepare(
+        `INSERT INTO asset_signal_dirty(asset_id)
+         SELECT asset_id FROM asset_dictionary WHERE asset IN (${chunk.map(() => "?").join(",")})
+         ON CONFLICT(asset_id) DO NOTHING`,
+      )
+      .bind(...chunk)
+      .run();
+  }
+}
+
 /** Refresh volatile asset features from canonical relations for identities touched by an event batch. */
 export async function rebuildCoreAssetSignals(db: D1Database, assets: Iterable<string>): Promise<number> {
-  const unique = [...new Set(assets)];
-  for (let index = 0; index < unique.length; index += 40) {
-    await db.batch(unique.slice(index, index + 40).map((asset) => db.prepare(UPSERT).bind(asset)));
+  const unique = [...new Set(assets)].filter(Boolean);
+  const solo = unique.filter((asset) => SOLO_ASSETS.has(asset));
+  const regular = unique.filter((asset) => !SOLO_ASSETS.has(asset));
+  for (const asset of solo) {
+    await db.prepare(UPSERT).bind(asset).run();
+  }
+  for (let index = 0; index < regular.length; index += ASSET_UPSERT_BATCH) {
+    await db.batch(regular.slice(index, index + ASSET_UPSERT_BATCH).map((asset) => db.prepare(UPSERT).bind(asset)));
   }
   return unique.length;
 }
 
 /** Refresh only the fields that depend on holder address projections. */
 export async function rebuildCoreAssetHolderSignals(db: D1Database, assets: Iterable<string>): Promise<number> {
-  const unique = [...new Set(assets)];
-  for (let index = 0; index < unique.length; index += 80) {
-    await db.batch(unique.slice(index, index + 80).map((asset) => db.prepare(HOLDER_UPDATE).bind(asset)));
+  const unique = [...new Set(assets)].filter(Boolean);
+  const solo = unique.filter((asset) => SOLO_ASSETS.has(asset));
+  const regular = unique.filter((asset) => !SOLO_ASSETS.has(asset));
+  for (const asset of solo) {
+    await db.prepare(HOLDER_UPDATE).bind(asset).run();
+  }
+  for (let index = 0; index < regular.length; index += ASSET_HOLDER_BATCH) {
+    await db.batch(
+      regular.slice(index, index + ASSET_HOLDER_BATCH).map((asset) => db.prepare(HOLDER_UPDATE).bind(asset)),
+    );
   }
   return unique.length;
 }
@@ -194,7 +229,7 @@ export async function rebuildCoreAssetHolderSignals(db: D1Database, assets: Iter
 /** Bounded full-population repair cycle using the same convergent per-identity writer as event maintenance. */
 export async function runCoreAssetSignalsStep(
   db: D1Database,
-  limit = 400,
+  limit = 120,
   force = false,
 ): Promise<{ processed: number; cursor: number; cycleComplete: boolean }> {
   const cursor = await getCoreStateInt(db, "asset_signals_cursor");
@@ -209,12 +244,15 @@ export async function runCoreAssetSignalsStep(
     .bind(limit)
     .all<{ asset_id: number; asset: string }>();
   if (dirty.results.length > 0) {
-    await rebuildCoreAssetSignals(
-      db,
-      dirty.results.map((row) => row.asset),
-    );
-    for (let index = 0; index < dirty.results.length; index += 90) {
-      const ids = dirty.results.slice(index, index + 90).map((row) => row.asset_id);
+    // Checkpoint dirty queue deletions per slice so a large sweep backlog drains
+    // durably without re-running completed assets if D1 throttles mid-step.
+    for (let index = 0; index < dirty.results.length; index += ASSET_UPSERT_BATCH) {
+      const slice = dirty.results.slice(index, index + ASSET_UPSERT_BATCH);
+      await rebuildCoreAssetSignals(
+        db,
+        slice.map((row) => row.asset),
+      );
+      const ids = slice.map((row) => row.asset_id);
       await db
         .prepare(`DELETE FROM asset_signal_dirty WHERE asset_id IN (${ids.map(() => "?").join(",")})`)
         .bind(...ids)
@@ -231,12 +269,13 @@ export async function runCoreAssetSignalsStep(
     .bind(limit)
     .all<{ asset_id: number; asset: string }>();
   if (holderDirty.results.length > 0) {
-    await rebuildCoreAssetHolderSignals(
-      db,
-      holderDirty.results.map((row) => row.asset),
-    );
-    for (let index = 0; index < holderDirty.results.length; index += 90) {
-      const ids = holderDirty.results.slice(index, index + 90).map((row) => row.asset_id);
+    for (let index = 0; index < holderDirty.results.length; index += ASSET_HOLDER_BATCH) {
+      const slice = holderDirty.results.slice(index, index + ASSET_HOLDER_BATCH);
+      await rebuildCoreAssetHolderSignals(
+        db,
+        slice.map((row) => row.asset),
+      );
+      const ids = slice.map((row) => row.asset_id);
       await db
         .prepare(`DELETE FROM asset_holder_signal_dirty WHERE asset_id IN (${ids.map(() => "?").join(",")})`)
         .bind(...ids)
