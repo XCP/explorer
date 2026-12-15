@@ -248,8 +248,9 @@ test("single-year activity and newcomers seek transactions by block_index and so
   assert.ok(newPlan.some((d) => d.includes("idx_blocks_time")));
   assert.ok(newPlan.some((d) => d.includes("idx_transactions_block")));
   assert.ok(newPlan.some((d) => d.includes("idx_transactions_source")));
+  assert.ok(newPlan.some((d) => d.includes("MATERIALIZE bounds")));
   assert.equal(
-    newPlan.some((d) => d.startsWith("SCAN transactions")),
+    newPlan.some((d) => d.startsWith("SCAN transactions") || d.includes("CO-ROUTINE first_block")),
     false,
   );
   raw.close();

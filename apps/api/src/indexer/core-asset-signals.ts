@@ -32,7 +32,7 @@ const UPSERT = `INSERT INTO asset_signals(
 WITH identity AS (SELECT asset_id FROM asset_dictionary WHERE asset=?1),
   tip AS (SELECT block_index FROM blocks ORDER BY block_index DESC LIMIT 1),
   holding AS (${HOLDER_PROJECTION}),
-  matches AS (
+  matches AS MATERIALIZED (
     SELECT tx0_address_id a0,tx1_address_id a1,block_index,
       CASE WHEN backward_asset_id=(SELECT asset_id FROM asset_dictionary WHERE asset='XCP')
            THEN CAST(backward_quantity AS REAL) END xcp
@@ -50,7 +50,8 @@ WITH identity AS (SELECT asset_id FROM asset_dictionary WHERE asset=?1),
       (SELECT count(DISTINCT address_id) FROM (
         SELECT a0 address_id FROM matches UNION ALL SELECT a1 FROM matches
       )) distinct_traders,
-      coalesce(max(xcp)/1e8,0) max_trade_xcp
+      coalesce(max(xcp)/1e8,0) max_trade_xcp,
+      coalesce(sum(CASE WHEN block_index>=(SELECT block_index-52560 FROM tip) THEN 1 ELSE 0 END),0) recent_matches
     FROM matches
   ),
   dispense AS (
@@ -61,37 +62,46 @@ WITH identity AS (SELECT asset_id FROM asset_dictionary WHERE asset=?1),
         distinct_dispense_buyers,
       coalesce(max(CASE WHEN item.destination_id<>item.source_id
         AND item.destination_id<>coalesce(dispenser.origin_id,item.source_id)
-        THEN CAST(item.quote_sats AS REAL) END)/1e8,0) max_dispense_btc_clean
+        THEN CAST(item.quote_sats AS REAL) END)/1e8,0) max_dispense_btc_clean,
+      coalesce(sum(CASE WHEN item.block_index>=(SELECT block_index-52560 FROM tip) THEN 1 ELSE 0 END),0) recent_dispenses
     FROM dispenses item LEFT JOIN dispensers dispenser ON dispenser.tx_index=item.dispenser_tx_index
     WHERE item.asset_id=(SELECT asset_id FROM identity)
-  ),
-  recent AS (
-    SELECT count(*) recent_events FROM (
-      SELECT block_index FROM matches WHERE block_index>=(SELECT block_index-52560 FROM tip)
-      UNION ALL SELECT block_index FROM dispenses
-        WHERE asset_id=(SELECT asset_id FROM identity) AND block_index>=(SELECT block_index-52560 FROM tip)
-    )
   ),
   sales AS (
     SELECT coalesce(max(CASE WHEN buyer_id IS NULL OR seller_id IS NULL OR buyer_id<>seller_id
         THEN usd_value END),0) max_realized_usd,
       coalesce(sum(CASE WHEN venue='emblem' THEN 1 ELSE 0 END),0) emblem_trades,
       count(DISTINCT strftime('%Y-%m',block_time,'unixepoch')) active_trade_months,
-      max(block_time) last_trade_time
+      max(block_time) last_trade_time,
+      coalesce(sum(CASE WHEN block_time>0 AND total>0
+        AND buyer_id IS NOT NULL AND seller_id IS NOT NULL AND buyer_id<>seller_id
+        AND (venue='dex' OR (venue='dispense' AND sale_class='single')
+          OR (venue='tokenly_swapbot' AND sale_class='single')
+          OR (venue='otc' AND sale_class IN ('likely','corroborated'))
+          OR (venue='emblem' AND sale_class='real'))
+        AND usd_value>0 THEN usd_value ELSE 0 END),0) clean_realized_usd,
+      count(DISTINCT CASE WHEN block_time>0 AND total>0
+        AND buyer_id IS NOT NULL AND seller_id IS NOT NULL AND buyer_id<>seller_id
+        AND (venue='dex' OR (venue='dispense' AND sale_class='single')
+          OR (venue='tokenly_swapbot' AND sale_class='single')
+          OR (venue='otc' AND sale_class IN ('likely','corroborated'))
+          OR (venue='emblem' AND sale_class='real'))
+        THEN buyer_id END) distinct_paid_buyers,
+      count(DISTINCT CASE WHEN block_time>0 AND total>0
+        AND buyer_id IS NOT NULL AND seller_id IS NOT NULL AND buyer_id<>seller_id
+        AND (venue='dex' OR (venue='dispense' AND sale_class='single')
+          OR (venue='tokenly_swapbot' AND sale_class='single')
+          OR (venue='otc' AND sale_class IN ('likely','corroborated'))
+          OR (venue='emblem' AND sale_class='real'))
+        THEN strftime('%Y-%m',block_time,'unixepoch') END) clean_active_trade_months,
+      count(DISTINCT CASE WHEN block_time>0 AND total>0
+        AND buyer_id IS NOT NULL AND seller_id IS NOT NULL AND buyer_id<>seller_id
+        AND (venue='dex' OR (venue='dispense' AND sale_class='single')
+          OR (venue='tokenly_swapbot' AND sale_class='single')
+          OR (venue='otc' AND sale_class IN ('likely','corroborated'))
+          OR (venue='emblem' AND sale_class='real'))
+        THEN venue END) market_venue_count
     FROM trades WHERE asset_id=(SELECT asset_id FROM identity)
-  ),
-  clean_sales AS (
-    SELECT coalesce(sum(CASE WHEN usd_value>0 THEN usd_value ELSE 0 END),0) clean_realized_usd,
-      count(DISTINCT buyer_id) distinct_paid_buyers,
-      count(DISTINCT strftime('%Y-%m',block_time,'unixepoch')) clean_active_trade_months,
-      count(DISTINCT venue) market_venue_count
-    FROM trades
-    WHERE asset_id=(SELECT asset_id FROM identity) AND block_time>0 AND total>0
-      AND buyer_id IS NOT NULL AND seller_id IS NOT NULL AND buyer_id<>seller_id
-      AND (venue='dex' OR (venue='dispense' AND sale_class='single')
-        OR (venue='tokenly_swapbot' AND sale_class='single')
-        OR (venue='otc' AND sale_class IN ('likely','corroborated'))
-        OR (venue='emblem' AND sale_class='real'))
   )
 SELECT identity.asset_id,asset.issuer_id,asset.divisible,asset.locked,
   holding.holders,holding.top1_pct,holding.burned_pct,holding.holder_breadth,
@@ -105,14 +115,15 @@ SELECT identity.asset_id,asset.issuer_id,asset.divisible,asset.locked,
   dispense.dispenses,dispense.dispense_btc,market.distinct_traders,
   (SELECT count(DISTINCT coalesce(origin_id,source_id)) FROM dispensers
     WHERE asset_id=identity.asset_id),
-  coalesce((SELECT block_index FROM tip)-asset.first_issuance_block_index,0),recent.recent_events,
+  coalesce((SELECT block_index FROM tip)-asset.first_issuance_block_index,0),
+  market.recent_matches+dispense.recent_dispenses,
   coalesce((SELECT block_index FROM tip)-market.last_trade_blk,0),dispense.max_dispense_btc,
   market.max_trade_xcp,coalesce(CAST(asset.supply_normalized AS REAL),0),sales.max_realized_usd,
   dispense.distinct_dispense_buyers,dispense.max_dispense_btc_clean,sales.emblem_trades,
-  sales.active_trade_months,sales.last_trade_time,clean_sales.clean_realized_usd,
-  clean_sales.distinct_paid_buyers,clean_sales.clean_active_trade_months,clean_sales.market_venue_count
+  sales.active_trade_months,sales.last_trade_time,sales.clean_realized_usd,
+  sales.distinct_paid_buyers,sales.clean_active_trade_months,sales.market_venue_count
 FROM identity LEFT JOIN assets asset ON asset.asset_id=identity.asset_id
-CROSS JOIN holding CROSS JOIN market CROSS JOIN dispense CROSS JOIN recent CROSS JOIN sales CROSS JOIN clean_sales
+CROSS JOIN holding CROSS JOIN market CROSS JOIN dispense CROSS JOIN sales
 WHERE 1
 ON CONFLICT(asset_id) DO UPDATE SET
   issuer_id=excluded.issuer_id,divisible=excluded.divisible,locked=excluded.locked,
