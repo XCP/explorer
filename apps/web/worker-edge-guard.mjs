@@ -1,8 +1,27 @@
 const APPLE_TOUCH_ICON = /^\/apple-touch-icon(?:-[^/]+)?\.png$/;
 const MSTILE_ICON = /^\/mstile-[^/]+\.png$/;
+const BLOCK_PAGE_PATH = /^\/block\/\d+$/;
+const TX_PAGE_PATH = /^\/tx\/[^/]+$/;
+const ADDRESS_PAGE_PATH = /^\/address\/[^/]+$/;
+
 const EDGE_HTML_MAX_TTL = 300;
 const EDGE_HTML_MIN_TTL = 15;
+const DYNAMIC_BLOCK_TTL = 300;
+const DYNAMIC_TX_FINALIZED_TTL = 300;
+const DYNAMIC_TX_OPEN_STOREFRONT_TTL = 30;
+const DYNAMIC_ADDRESS_TTL = 300;
 const EDGE_HTML_CACHE_ORIGIN = "https://xcp.io";
+
+// Cloudflare bot/challenge cookies do not personalize HTML and should not bypass edge caching.
+const CLOUDFLARE_ONLY_COOKIES = new Set(["cf_clearance", "__cf_bm", "_cfuvid"]);
+
+// Next.js App Router streams HTTP 200 for dynamic routes with loading.tsx even when
+// notFound() or an error boundary renders later in the stream. Never cache those.
+const STREAMED_ERROR_OR_NOT_FOUND =
+  /NEXT_HTTP_ERROR_FALLBACK|NEXT_NOT_FOUND|__next_error__|name="robots"[^>]*content="[^"]*noindex/i;
+const TX_CONFIRMED_MARKER = /\\?"status\\?":\\?"confirmed\\?"/;
+const TX_MEMPOOL_MARKER = /\\?"status\\?":\\?"mempool\\?"/;
+const TX_OPEN_STOREFRONT_MARKER = /· OPEN|Open order|open now/;
 
 function parseSMaxAge(cacheControl) {
   if (!cacheControl) return 0;
@@ -10,6 +29,37 @@ function parseSMaxAge(cacheControl) {
   if (lower.includes("no-store") || lower.includes("private") || lower.includes("no-cache")) return 0;
   const match = /(?:^|,\s*)s-maxage=(\d+)/i.exec(cacheControl);
   return match ? Number(match[1]) : 0;
+}
+
+export function hasNonCloudflareCookie(cookieHeader) {
+  if (!cookieHeader) return false;
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=");
+    const name = (eq === -1 ? part : part.slice(0, eq)).trim().toLowerCase();
+    if (!name) continue;
+    if (!CLOUDFLARE_ONLY_COOKIES.has(name)) return true;
+  }
+  return false;
+}
+
+export function isDynamicEdgeCacheCandidate(pathname) {
+  return BLOCK_PAGE_PATH.test(pathname) || TX_PAGE_PATH.test(pathname) || ADDRESS_PAGE_PATH.test(pathname);
+}
+
+/**
+ * Determine per-colo `caches.default` TTL (seconds) for intentionally dynamic
+ * HTML routes that skip R2 ISR to avoid unbounded bucket growth.
+ */
+export function resolveDynamicEdgeHtmlTtl(pathname, html) {
+  if (!html || STREAMED_ERROR_OR_NOT_FOUND.test(html)) return 0;
+  if (BLOCK_PAGE_PATH.test(pathname)) return DYNAMIC_BLOCK_TTL;
+  if (ADDRESS_PAGE_PATH.test(pathname)) return DYNAMIC_ADDRESS_TTL;
+  if (TX_PAGE_PATH.test(pathname)) {
+    if (TX_MEMPOOL_MARKER.test(html) || !TX_CONFIRMED_MARKER.test(html)) return 0;
+    if (TX_OPEN_STOREFRONT_MARKER.test(html)) return DYNAMIC_TX_OPEN_STOREFRONT_TTL;
+    return DYNAMIC_TX_FINALIZED_TTL;
+  }
+  return 0;
 }
 
 function isCacheableDocumentRequest(request, url) {
@@ -28,7 +78,7 @@ function isCacheableDocumentRequest(request, url) {
   if (url.searchParams.has("_rsc")) return false;
   const headers = request.headers;
   if (
-    headers.has("cookie") ||
+    hasNonCloudflareCookie(headers.get("cookie")) ||
     headers.has("authorization") ||
     headers.has("rsc") ||
     headers.has("next-router-prefetch") ||
@@ -172,6 +222,26 @@ export function wrapWorkerHandler(handler) {
             headers: storedHeaders,
           });
           ctx.waitUntil(cache.put(key, stored).catch(() => undefined));
+        } else if (contentType.includes("text/html") && isDynamicEdgeCacheCandidate(url.pathname)) {
+          const cloned = response.clone();
+          const origHeaders = new Headers(response.headers);
+          const status = response.status;
+          ctx.waitUntil(
+            (async () => {
+              const html = await cloned.text();
+              const ttl = resolveDynamicEdgeHtmlTtl(url.pathname, html);
+              if (ttl <= 0) return;
+              const storedHeaders = new Headers(origHeaders);
+              const origCc = origHeaders.get("cache-control");
+              if (origCc) storedHeaders.set("x-edge-orig-cc", origCc);
+              storedHeaders.set("cache-control", `public, max-age=${ttl}`);
+              storedHeaders.delete("vary");
+              storedHeaders.delete("content-encoding");
+              storedHeaders.delete("content-length");
+              storedHeaders.delete("transfer-encoding");
+              await cache.put(key, new Response(html, { status, headers: storedHeaders }));
+            })().catch(() => undefined),
+          );
         }
       }
 
