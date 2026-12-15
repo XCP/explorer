@@ -1,7 +1,6 @@
 import type { Env } from "#api/env";
 import { runCoreAddressSignalsStep } from "#api/indexer/core-address-signals";
 import { maybeRefreshAddressReputations } from "#api/indexer/address-reputation";
-import { maybeBuildGraph } from "#api/indexer/graph";
 import { refreshCollectionCandidates } from "#api/queries/candidates";
 import { refreshVaultsCache } from "#api/queries/vaults";
 import { reconcileRecoveryAttempts } from "#api/recovery/attempts";
@@ -41,8 +40,6 @@ export async function runRecoveryMaintenance(env: Env): Promise<boolean> {
       await runScheduledJob("scanRecoveryTransactions", () => scanRecoveryTransactions(env, 100));
       await runScheduledJob("verifyRecoveryTransactions", () => verifyRecoveryTransactions(env, 10));
       await runScheduledJob("reconcileRecoveryAttempts", () => reconcileRecoveryAttempts(env, 25));
-      // The graph is built and internally block-gated; an occasional rebuild follows recovery on this lane.
-      await runScheduledJob("maybeBuildGraph", () => maybeBuildGraph(env));
     },
     15 * 60,
   );

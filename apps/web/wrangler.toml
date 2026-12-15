@@ -1,7 +1,7 @@
 name = "xcp-web"
 compatibility_date = "2025-03-01"
 compatibility_flags = ["nodejs_compat"]
-main = ".open-next/worker.js"
+main = "worker.mjs"
 
 # Production host patterns are exact: API and CDN subdomains are untouched. `www` stays attached
 # only as ingress for the zone-level canonical redirect, which runs before this Worker.
@@ -21,6 +21,14 @@ binding = "ASSETS"
 NEXT_PUBLIC_API_BASE = "https://api.xcp.io"
 
 [observability]
+enabled = true
+head_sampling_rate = 0.01
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 0.01
+
+[observability.traces]
 enabled = true
 head_sampling_rate = 0.01
 
@@ -54,7 +62,7 @@ new_sqlite_classes = ["DOQueueHandler"]
 [[r2_buckets]]
 binding = "NEXT_INC_CACHE_R2_BUCKET"
 bucket_name = "xcp-web-inc-cache"
-# LIFECYCLE: objects expire after 30 days, set 2026-08-17 via
+# LIFECYCLE: objects expire after 7 days (tightened from 30d).
 #   wrangler r2 bucket lifecycle add <bucket> expire-stale-isr "" --expire-days 30
 # Recorded here because it is NOT in code and nothing else would reveal it.
 # OpenNext only ever WRITES to this bucket -- there is no eviction, so one

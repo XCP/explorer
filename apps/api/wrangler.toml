@@ -10,6 +10,14 @@ routes = [{ pattern = "api.xcp.io/*", zone_name = "xcp.io" }]
 enabled = true
 head_sampling_rate = 0.01
 
+[observability.logs]
+enabled = true
+head_sampling_rate = 0.01
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.01
+
 [limits]
 cpu_ms = 300000
 

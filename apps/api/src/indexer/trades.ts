@@ -316,6 +316,8 @@ export async function reconcileDirtyEmblemTrades(db: D1Database): Promise<{
   cleared: number;
   remaining: number;
 }> {
+  const pending = await db.prepare(`SELECT 1 pending FROM emblem_trade_dirty LIMIT 1`).first();
+  if (!pending) return { written: 0, cleared: 0, remaining: 0 };
   const dirtyFilter = `AND sale.contract_id=(
       SELECT contract_id FROM emblem_trade_dirty ORDER BY contract_id,token_id LIMIT ?
     ) AND sale.token_id=(
@@ -381,8 +383,20 @@ export async function buildTrades(env: Env): Promise<TradesBuildProgress> {
   writes.emblem_reconcile = emblemReconcile.written;
   writes.emblem_dirty_cleared = emblemReconcile.cleared;
 
-  const scarce = await env.CORE_DB.prepare(SCARCE_TRADES_SQL).run();
-  writes.scarce = scarce.meta.rows_written ?? 0;
+  const scarceTip = Number(
+    (await env.CORE_DB.prepare(`SELECT COALESCE(MAX(rowid),0) tip FROM scarce_city_sales`).first<{ tip: number }>())
+      ?.tip ?? 0,
+  );
+  const scarceCursor = await getCoreStateInt(env.CORE_DB, "trades_cur_scarce");
+  if (scarceCursor < scarceTip) {
+    const [scarce] = await env.CORE_DB.batch([
+      env.CORE_DB.prepare(SCARCE_TRADES_SQL),
+      setCoreStateStatement(env.CORE_DB, "trades_cur_scarce", scarceTip),
+    ]);
+    writes.scarce = scarce.meta.rows_written ?? 0;
+  } else {
+    writes.scarce = 0;
+  }
   const swapbotVersion = await getCoreStateInt(env.CORE_DB, "trades_tokenly_swapbot_version");
   if (swapbotVersion < SWAPBOT_PROJECTION_VERSION) {
     const swapbot = await env.CORE_DB.batch([

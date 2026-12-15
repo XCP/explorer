@@ -12,7 +12,6 @@ import { crawlEmblemStep } from "#api/indexer/emblem";
 import { crawlAssetSupply } from "#api/indexer/asset-supply";
 import { buildTags } from "#api/indexer/tags";
 import { crawlCollections } from "#api/indexer/collections";
-import { buildHolderCohesion } from "#api/indexer/holder-cohesion";
 import { backfillEthereumBlockTimes } from "#api/indexer/ethereum-block-times";
 import { crawlScarceSales } from "#api/indexer/scarce-sales";
 import { classifyVaults } from "#api/indexer/vault-contents";
@@ -21,9 +20,7 @@ import { crawlEmblemTransfers } from "#api/indexer/emblem-transfers";
 import { crawlTokenscanCollections } from "#api/indexer/tokenscan-collections";
 import { syncCounterTags } from "#api/indexer/counters";
 import { buildScamAttribution } from "#api/indexer/emblem-scam";
-import { graphEval } from "#api/indexer/graph-eval";
 import { buildTrades, reconcileDirtyEmblemTrades } from "#api/indexer/trades";
-import { buildGraphTrust } from "#api/indexer/graph";
 import {
   crawlPrices,
   crawlSpotPrices,
@@ -273,13 +270,6 @@ admin.post("/admin/build-collection-creators", async (c) => {
   return c.json(await rebuildCollectionCreators(c.env.CORE_DB));
 });
 
-// Batch-compute holder cohesion onto asset_signals. Cursored: body {after, limit} → {processed, next, sample}.
-admin.post("/admin/cohesion", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as { after?: string; limit?: number };
-  const limit = Math.min(Math.max(body?.limit ?? 40, 1), 120);
-  return c.json(await buildHolderCohesion(c.env, body?.after ?? "", limit));
-});
-
 admin.post("/admin/backfill-ethereum-block-times", async (c) => {
   return c.json(await backfillEthereumBlockTimes(c.env));
 });
@@ -294,10 +284,6 @@ admin.post("/admin/crawl-emblem-transfers", async (c) => {
 admin.post("/admin/build-scam-attribution", async (c) => {
   return c.json(await buildScamAttribution(c.env, true));
 });
-
-// Graph-reputation SCORECARD: objective success criteria for the current graph (recall, false-flags,
-// distrust contamination, watchlist coverage, tier sizes). Run after each rebuild; compare across variants.
-admin.get("/admin/graph-eval", async (c) => c.json(await graphEval(c.env)));
 
 // Classify Emblem vault contents + crack state (real vs scam sales). Loop until {wrapped:true} to sweep
 // the whole vault universe; bounded batch per call. Run before build-trades so the fold sees fresh classes.
@@ -369,17 +355,6 @@ admin.post("/admin/import-dextrade-history", async (c) => {
 // Map trades onto the price calendar (fills usd_value). Loop until {done:true}.
 admin.post("/admin/apply-usd", async (c) => {
   return c.json(await applyTradeUsd(c.env));
-});
-
-// Graph-reputation trait (Phase C): advance the bounded Min-k-PPR TrustRank + Anti-TrustRank build one step
-// (build -> iterate -> finalize). Loop until {done:true}; POST ?reset=1 to restart from scratch, ?work=N to
-// tune the units advanced per call. See src/indexer/graph.ts + docs/graph-reputation.md.
-//   POST /admin/build-graph?reset=1   then   POST /admin/build-graph  (repeat until done)
-admin.post("/admin/build-graph", async (c) => {
-  const work = optionalBoundedInteger(c.req.query("work"), { min: 1, max: 40 });
-  const reset = c.req.query("reset") === "1";
-  const bipartite = c.req.query("bipartite") === "1"; // experiment: include holder<->asset edges
-  return c.json(await buildGraphTrust(c.env, { work, reset, bipartite }));
 });
 
 // SIGNAL-TEST HARNESS — the research loop's measuring stick. Score a CANDIDATE signal (any SQL expression

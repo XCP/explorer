@@ -8,7 +8,7 @@ import { Stat } from "@/components/ui/card";
 import { TagMembers } from "@/components/tag-members";
 import { commas, compact } from "@/lib/format";
 
-export const revalidate = 300;
+export const revalidate = 1800;
 export const generateStaticParams = () => [];
 
 // Request limit=1000 so SSR and <TagMembers> share one cached full-tag aggregation instead of

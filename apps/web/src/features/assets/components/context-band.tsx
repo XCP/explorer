@@ -21,11 +21,6 @@ export function ContextBand({
   // insular = the holder ring behind it). The insular sentence carries the raw counts in its title.
   const integrity: { text: string; title?: string }[] = [];
   if (detail.rating?.status === "integrity_flag") integrity.push({ text: "integrity flag" });
-  if (detail.cohesion?.insular)
-    integrity.push({
-      text: "insular holder base — top holders trade mostly among themselves",
-      title: `${detail.cohesion.edges} interaction ties among the top holders${detail.cohesion.strong ? `, ${detail.cohesion.strong} strong (4+ repeats)` : ""} · cohesion ${detail.cohesion.score.toFixed(1)} (traded-asset median ≈ 4)`,
-    });
   if (integrity.length) {
     return (
       <div className="ctxband integrity">
