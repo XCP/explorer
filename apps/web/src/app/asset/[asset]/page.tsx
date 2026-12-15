@@ -23,7 +23,7 @@ import { HolderMakeup } from "@/features/assets/components/holder-makeup";
 import { PendingActions } from "@/components/pending-actions";
 import { amount, collectionLabel, commas, compact, short, timeAgo, usdCompact } from "@/lib/format";
 
-export const revalidate = 120;
+export const revalidate = 600;
 export const generateStaticParams = () => [];
 
 // Server-fetch the asset once; service-binding calls are not Next's global fetch, so React cache

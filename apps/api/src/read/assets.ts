@@ -237,20 +237,8 @@ assets.get("/v2/assets/:asset", async (c) => {
     collection_card: collectionRes?.card ?? null,
     artist: artistRes ? { tag: artistRes.tag, name: artistRes.name, slug: artistRes.slug } : null,
     feed_counts: feedCountsRes,
-    // holder cohesion: edges among top holders ÷ holders. Median among traded assets ~4, so only the top decile
-    // (≥9) is an insular holder base — the holders overwhelmingly trade among themselves. That alone is often a
-    // harmless airdrop cohort ($0 volume), so `insular` flags only the market-integrity case: insular AND real
-    // realized volume (≥$1k) ⇒ the wash / inflated-volume suspect. Score/edges/strong are stored for all so a
-    // future diagnostic view can rank the broader insular set.
-    cohesion:
-      sig && sig.holder_cohesion != null
-        ? {
-            score: sig.holder_cohesion,
-            edges: sig.cohesion_edges ?? 0,
-            strong: sig.cohesion_strong ?? 0,
-            insular: sig.holder_cohesion >= 9 && (sig.max_realized_usd ?? 0) >= 1000,
-          }
-        : null,
+    // Holder cohesion depended on the retired graph_edges table; keep field null for wire compatibility.
+    cohesion: null,
     conviction: convictionRaw != null ? { score: convictionScore(convictionRaw) } : null,
   };
   // 120s: the asset's headline data (supply, holders, score, tags) drifts slowly; a 2-min cache window cuts

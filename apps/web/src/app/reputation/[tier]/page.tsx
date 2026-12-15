@@ -8,7 +8,7 @@ import { SectionHeader, SectionIdentity, SectionStats } from "@/components/secti
 import { addrCell } from "@/features/records/cells";
 import { commas } from "@/lib/format";
 
-export const revalidate = 300;
+export const revalidate = 1800;
 export const generateStaticParams = () => [];
 
 const VALID = new Set(["exceptional", "strong", "established", "limited"]);

@@ -6,7 +6,6 @@
  */
 import type { Context, Next } from "hono";
 import type { Env } from "#api/env";
-import { graphLimit } from "#api/read/graph";
 
 // The Cache API is keyed before route handlers run, so D1 cache-key changes alone cannot invalidate an
 // already-cached response. Bump this contract version when a read response's historical meaning changes.
@@ -52,8 +51,6 @@ const ALLOWED_READ_QUERY_PARAMS = new Set([
 function canonicalizePath(pathname: string): string {
   const assetSubroute = /^(\/v2\/assets\/)([^/]+)(\/[^/]+)$/.exec(pathname);
   if (assetSubroute) return `${assetSubroute[1]}${assetSubroute[2].toUpperCase()}${assetSubroute[3]}`;
-  const graphAsset = /^(\/v2\/graph\/asset\/)([^/]+)$/.exec(pathname);
-  if (graphAsset) return `${graphAsset[1]}${graphAsset[2].toUpperCase()}`;
   const txRoute = /^(\/v2\/transactions\/)([0-9a-fA-F]{64})(\/[^/]+)?$/.exec(pathname);
   if (txRoute) return `${txRoute[1]}${txRoute[2].toLowerCase()}${txRoute[3] ?? ""}`;
   const mempoolTx = /^(\/v2\/mempool\/transactions\/)([0-9a-fA-F]{64})$/.exec(pathname);
@@ -65,18 +62,14 @@ function canonicalizePath(pathname: string): string {
 
 export function canonicalEdgeCacheTarget(rawUrl: string): {
   keyUrl: URL;
-  graphKind: string | undefined;
   reportTtl: number | undefined;
   isAssetDetail: boolean;
 } {
   const keyUrl = new URL(rawUrl);
   keyUrl.pathname = canonicalizePath(keyUrl.pathname);
-  const graphKind = /^\/v2\/graph\/(asset|address)\/[^/]+$/.exec(keyUrl.pathname)?.[1];
   const reportTtl = REPORT_FALLBACK_TTL[keyUrl.pathname];
-  if (graphKind || reportTtl || keyUrl.pathname === "/v2/status") {
-    const limit = keyUrl.searchParams.get("limit");
+  if (reportTtl || keyUrl.pathname === "/v2/status") {
     keyUrl.search = "";
-    if (graphKind) keyUrl.searchParams.set("limit", String(graphLimit(graphKind, limit ?? undefined)));
   } else {
     const kept: Array<[string, string]> = [];
     for (const [name, value] of keyUrl.searchParams.entries()) {
@@ -88,7 +81,7 @@ export function canonicalEdgeCacheTarget(rawUrl: string): {
   }
   keyUrl.searchParams.set("__read_contract", READ_EDGE_CACHE_VERSION);
   const isAssetDetail = /^\/v2\/assets\/[^/]+$/.test(keyUrl.pathname);
-  return { keyUrl, graphKind, reportTtl, isAssetDetail };
+  return { keyUrl, reportTtl, isAssetDetail };
 }
 
 export function isEdgeCacheableResponse(res: Response | undefined): boolean {
@@ -106,9 +99,9 @@ export function isEdgeCacheableResponse(res: Response | undefined): boolean {
 export async function edgeCache(c: Context<{ Bindings: Env }>, next: Next): Promise<Response | void> {
   const cache = typeof caches !== "undefined" ? caches.default : undefined;
   if (c.req.method !== "GET" || !cache) return next();
-  const { keyUrl, graphKind, reportTtl, isAssetDetail } = canonicalEdgeCacheTarget(c.req.url);
+  const { keyUrl, reportTtl, isAssetDetail } = canonicalEdgeCacheTarget(c.req.url);
   const key = new Request(keyUrl);
-  const fallbackTtl = isAssetDetail ? 604800 : graphKind ? 86400 : reportTtl;
+  const fallbackTtl = isAssetDetail ? 604800 : reportTtl;
   const fallbackUrl = new URL(isAssetDetail ? keyUrl.origin + keyUrl.pathname : keyUrl);
   fallbackUrl.searchParams.set(isAssetDetail ? "__asset_last_good" : "__last_good", READ_EDGE_CACHE_VERSION);
   const fallbackKey = new Request(fallbackUrl);
