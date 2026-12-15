@@ -29,7 +29,7 @@ enabled = true
 head_sampling_rate = 0.01
 
 [observability.traces]
-enabled = true
+enabled = false
 head_sampling_rate = 0.01
 
 # Server components can't fetch a sibling worker's public workers.dev URL from inside Cloudflare
