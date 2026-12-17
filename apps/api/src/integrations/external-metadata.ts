@@ -1,6 +1,9 @@
+import { fetchOrdinalsInscriptionText, parseOrdinalsContentUrl } from "#api/integrations/ordinals";
 import { discard } from "#api/lib/net";
 
 const REQUEST_TIMEOUT_MS = 8_000;
+// ordinals.com may tarpit or 403 server-side fetches; fail over to Bitcoin chain data promptly.
+const ORDINALS_HTTP_TIMEOUT_MS = 4_000;
 const MAX_BODY_CHARS = 262_144;
 
 /** Preserve the existing text prefix without reading the rest of a remote document. */
@@ -40,10 +43,11 @@ export async function fetchExternalMetadata(urls: string[]): Promise<ExternalMet
   let lastStatus = 0;
   for (const url of urls) {
     const attempts = /arweave\.net\/|\.ar\.io\//i.test(url) ? 3 : 1;
+    const timeoutMs = parseOrdinalsContentUrl(url) ? ORDINALS_HTTP_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
     for (let attempt = 0; attempt < attempts; attempt++) {
       const response = await fetch(url, {
         redirect: "follow",
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
         headers: { "user-agent": "xcp.io/1.0", accept: "application/json,*/*" },
       }).catch(() => null);
       if (response?.ok) return { text: await readMetadataPrefix(response), lastStatus };
@@ -54,6 +58,15 @@ export async function fetchExternalMetadata(urls: string[]): Promise<ExternalMet
         await discard(response);
       }
     }
+  }
+  for (const url of urls) {
+    const ord = parseOrdinalsContentUrl(url);
+    if (!ord) continue;
+    const text = await fetchOrdinalsInscriptionText(ord.txid, ord.index, {
+      maxBytes: MAX_BODY_CHARS * 3 + 3,
+      timeoutMs: REQUEST_TIMEOUT_MS,
+    });
+    if (text !== null) return { text: text.slice(0, MAX_BODY_CHARS), lastStatus };
   }
   return { text: null, lastStatus };
 }

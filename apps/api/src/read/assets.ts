@@ -5,6 +5,7 @@
 import type { AssetDetail, AssetActivityMonth, RatingsOverview } from "@xcp/shared/assets";
 import { primaryDatabase } from "#api/db";
 import { fetchExternalMetadata } from "#api/integrations/external-metadata";
+import { parseOrdinalsContentUrl } from "#api/integrations/ordinals";
 import { boundedInteger } from "#api/http/numbers";
 import { limitAssetListMiss } from "#api/http/rate-budget";
 import { router, J, lim, off, round, cached } from "#api/read/respond";
@@ -451,7 +452,7 @@ function jsonCandidates(url: string): string[] {
   out.push(url);
   const bare = arweaveBareUrl(url);
   if (bare) out.push(bare);
-  if (/^https:\/\//i.test(url)) out.push(url.replace(/^https:/i, "http:"));
+  if (/^https:\/\//i.test(url) && !parseOrdinalsContentUrl(url)) out.push(url.replace(/^https:/i, "http:"));
   return [...new Set(out)];
 }
 
