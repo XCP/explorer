@@ -45,7 +45,7 @@ const SOURCE_STORY: Record<string, { name: string; note: string }> = {
   dex_vwm: { name: "On-chain DEX", note: "superseded by the combined on-chain market edge" },
   coinmarketcap_aggregate: {
     name: "CMC aggregate",
-    note: "observed multi-exchange daily aggregates (historical import)",
+    note: "multi-exchange daily aggregates; not used for XCP since its exchanges began delisting it in October 2026",
   },
   zaif_vwm: {
     name: "Zaif XCP/JPY",
@@ -53,7 +53,7 @@ const SOURCE_STORY: Record<string, { name: string; note: string }> = {
   },
   dextrade_xcpbtc_spot: {
     name: "Dex-Trade spot",
-    note: "latest CEX XCP/BTC execution × Coinbase BTC/USD (last-resort live quote)",
+    note: "latest CEX XCP/BTC execution × Coinbase BTC/USD (last resort until it delisted XCP in October 2026)",
   },
   coinbase_spot: { name: "Coinbase spot", note: "intraday BTC/USD ticker" },
 };

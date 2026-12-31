@@ -3,15 +3,13 @@
  * in dollars across venues (XCP/BTC/ETH), on top of the USDC rows already priced at ingest.
  *
  *   BTC/USD, ETH/USD  ← Coinbase Exchange daily candles (no key; resumable backfill to 2015/2016)
- *   XCP/USD           ← observed CMC aggregate when available; otherwise XCP/BTC × BTC/USD
+ *   XCP/USD           ← on-chain XCP/BTC (dispenser fills and DEX matches) × BTC/USD; recorded exchange prices
+ *                       fill older days only, see EXCHANGE_XCP_PRICES_END
  *
  * `prices(day, currency, usd)` is the calendar; `applyTradeUsd` maps each trade's day+currency onto it.
  */
 import type { Env } from "#api/env";
 import { fetchCoinbaseCandles, fetchCoinbaseSpot } from "#api/integrations/coinbase";
-import { fetchDexTradeHistory, fetchDexTradeMarket, type DexTradeObservation } from "#api/integrations/dex-trade";
-import { fetchCmcXcpLatest } from "#api/integrations/coinmarketcap";
-import { fetchZaifTrades, zaifDailyVwm } from "#api/integrations/zaif";
 import { getCoreStateInt, setCoreState } from "#api/indexer/core-state";
 
 // Coinbase product + first-listed day (unix sec) per currency.
@@ -76,7 +74,7 @@ const sourceRank = (source: string) => `CASE ${source}
   WHEN 'market_vwm' THEN 35
   WHEN 'coinmarketcap_aggregate' THEN 30
   WHEN 'zaif_vwm' THEN 25
-  WHEN 'dextrade_xcpbtc_spot' THEN 20
+  WHEN 'dextrade_xcpbtc_spot' THEN 20 -- retired October 2026; still ranks the days it priced
   WHEN 'burn_vwm' THEN 10
   WHEN 'dex_vwm' THEN 5
   WHEN 'market_vwm_thin' THEN 4
@@ -93,115 +91,17 @@ const selectionPredicate = (current = "prices", candidate = "excluded") => `(
 
 export const PRICE_SELECTION_PREDICATE = selectionPredicate();
 
-/** Import Dex-Trade's daily XCP/BTC candle history (their chart endpoint reaches back to 2024-06-30)
- *  as venue=cex observations with executed volume — the corroboration series the single-day spot
- *  captures never accumulated. Candle prices are satoshis (÷1e8 → BTC/XCP); volume is base-asset
- *  satoshi units (÷1e8 → XCP). Observations only: the daily calendar's selection policy is untouched. */
-export async function importDexTradeHistory(env: Env): Promise<Record<string, unknown>> {
-  const now = Math.floor(Date.now() / 1_000);
-  const out: Record<string, unknown> = {};
-  for (const pair of ["XCPBTC", "PEPECASHBTC"] as const) {
-    const base = pair.slice(0, -3); // XCP | PEPECASH — the candle pair minus its BTC quote
-    try {
-      const candles = await fetchDexTradeHistory(pair, now);
-      let written = 0;
-      for (let i = 0; i < candles.length; i += 50) {
-        const batch = candles.slice(i, i + 50).map((candle) =>
-          env.CORE_DB.prepare(
-            `INSERT INTO market_price_observations(
-               day,base_currency,quote_currency,source,venue,price,volume_base,trades,first_time,last_time,method)
-             VALUES(date(?1,'unixepoch'),?4,'BTC','dex-trade','cex',?2,?3,0,?1,?1,'daily_close')
-             ON CONFLICT(day,base_currency,quote_currency,source,venue) DO UPDATE SET
-               price=excluded.price,volume_base=excluded.volume_base,method=excluded.method,
-               first_time=excluded.first_time,last_time=excluded.last_time`,
-          ).bind(candle.time, candle.close / 1e8, candle.volume / 1e8, base),
-        );
-        const results = await env.CORE_DB.batch(batch);
-        written += results.length;
-      }
-      out[base] = { candles: candles.length, written, from: candles[0]?.time, to: candles[candles.length - 1]?.time };
-    } catch (error) {
-      out[base] = { err: error instanceof Error ? error.message : String(error) };
-    }
-  }
-  return out;
-}
-
-/** Keep the two strongest XCP sources flowing forward: CMC's aggregate (one free-tier credit per
- *  poll — the calendar's dominant source stopped accruing when the one-shot imports ended) and
- *  Zaif's live XCP/JPY tape (best-measured source in the audit; the monthly CSV import stays
- *  authoritative and overwrites live rows via its distinct method label). CMC lands in BOTH the
- *  observation store and the daily calendar at its established rank; Zaif stays observation-only
- *  until a selection-policy change is decided on its own merits. */
-export async function crawlMarketQuotes(env: Env): Promise<Record<string, unknown>> {
-  const out: Record<string, unknown> = {};
-  if (env.CMC_API_KEY) {
-    try {
-      const quote = await fetchCmcXcpLatest(env.CMC_API_KEY);
-      const day = quote.lastUpdated.slice(0, 10);
-      await env.CORE_DB.prepare(
-        `INSERT INTO market_price_observations(
-           day,base_currency,quote_currency,source,venue,price,volume_base,trades,first_time,last_time,method)
-         VALUES(?1,'XCP','USD','coinmarketcap','aggregate',?2,?3,0,?4,?4,'latest_quote')
-         ON CONFLICT(day,base_currency,quote_currency,source,venue) DO UPDATE SET
-           price=excluded.price,volume_base=excluded.volume_base,
-           first_time=COALESCE(market_price_observations.first_time,excluded.first_time),
-           last_time=excluded.last_time,method=excluded.method`,
-      )
-        .bind(
-          day,
-          quote.priceUsd,
-          // volume_base is base-asset units everywhere else in this table (XCP), and CMC reports
-          // volume_24h in DOLLARS. Dividing by the price from the SAME quote converts it exactly.
-          // It used to bind a literal 0 here despite the parser already returning the figure, which
-          // silently gave the aggregate no weight in anything that reasons about volume.
-          quote.volume24hUsd / quote.priceUsd,
-          Math.floor(Date.parse(quote.lastUpdated) / 1000),
-        )
-        .run();
-      await upsertPrices(env.CORE_DB, [
-        {
-          day,
-          currency: "XCP",
-          usd: quote.priceUsd,
-          source: "coinmarketcap_aggregate",
-          observedDay: day,
-          fidelity: 2,
-          priceKind: "direct",
-          derivationDepth: 0,
-          selectionReason: "direct_aggregate_usd",
-        },
-      ]);
-      out.cmc = { day, usd: quote.priceUsd };
-    } catch (error) {
-      out.cmc = { err: error instanceof Error ? error.message : String(error) };
-    }
-  } else {
-    out.cmc = { skipped: "CMC_API_KEY not configured" };
-  }
-  try {
-    const days = zaifDailyVwm(await fetchZaifTrades("xcp_jpy"));
-    let written = 0;
-    for (const dayRow of days) {
-      const result = await env.CORE_DB.prepare(
-        `INSERT INTO market_price_observations(
-           day,base_currency,quote_currency,source,venue,price,volume_base,trades,first_time,last_time,method)
-         VALUES(?1,'XCP','JPY','zaif','cex',?2,?3,?4,?5,?6,'live_poll_vwm')
-         ON CONFLICT(day,base_currency,quote_currency,source,venue) DO UPDATE SET
-           price=excluded.price,volume_base=excluded.volume_base,trades=excluded.trades,
-           first_time=excluded.first_time,last_time=excluded.last_time
-         WHERE market_price_observations.method='live_poll_vwm'`,
-      )
-        .bind(dayRow.day, dayRow.price, dayRow.volume, dayRow.trades, dayRow.firstTime, dayRow.lastTime)
-        .run();
-      written += result.meta.rows_written ?? 0;
-    }
-    out.zaif = { days: days.length, written };
-  } catch (error) {
-    out.zaif = { err: error instanceof Error ? error.message : String(error) };
-  }
-  return out;
-}
+/**
+ * From this day no exchange or aggregator figure prices XCP; the chain does, alone.
+ *
+ * Dex-Trade delisted XCP in October 2026, which left Zaif as the only exchange, and Zaif announced
+ * on 2026-12-25 that its trading ends on 2027-01-22. An aggregator with no active market behind it
+ * repeats its last figure: CMC gave the same $1.822347 for 16, 17 and 18 December 2026, days on
+ * which dispensers were filling near $2.55. The thin tier covers a quiet day better than that.
+ *
+ * What was recorded before this day keeps its rank, and later observations stay on file unselected.
+ */
+export const EXCHANGE_XCP_PRICES_END = "2026-10-22";
 
 /**
  * Rebuild only one UTC day's on-chain XCP/BTC observations.
@@ -238,7 +138,7 @@ export async function refreshDayMarketObservations(env: Env, day: string): Promi
  * Re-derive ONE day's chain-priced XCP/USD, at the cadence the exchange spot is written.
  *
  * The chain-derived build lived only inside crawlPrices, gated at 144 blocks, while the Dex-Trade
- * spot beside it is gated at 1. So a single exchange execution took every new UTC day within
+ * spot then written beside it was gated at 1. So a single exchange execution took every new UTC day within
  * minutes of midnight and held it — with nothing on the chain's side written to outrank it — until
  * the daily job happened to fire, hours later. The published XCP price stepped from ~$1.82 to
  * ~$2.87 and back once a day, and `change_pct` reported that step as a market move: -24.9% on a
@@ -266,18 +166,17 @@ export async function refreshDayXcpUsd(env: Env, day: string): Promise<Record<st
   };
 }
 
-/** Persist a directly observed BTC/USD ticker and a recent XCP/BTC exchange ticker, with explicit lower
- * fidelity than the completed daily calendar but higher fidelity than a carried on-chain edge. This prices
- * today's new sales immediately; it never rewrites a historical day with today's quote. */
+/** Persist a directly observed BTC/USD ticker, then today's chain-priced XCP/USD, so today's new
+ * sales are priced immediately; it never rewrites a historical day with today's quote.
+ *
+ * Dex-Trade's XCP/BTC spot used to be written here too. It delisted XCP in October 2026 and its API
+ * no longer knows the pair. The prices and volumes recorded from it stay in the calendar. */
 export async function crawlSpotPrices(env: Env): Promise<Record<string, unknown>> {
   const now = Math.floor(Date.now() / 1_000);
   try {
-    // BTC/USD is the independent base quote needed by every same-day BTC trade. Do not couple its
-    // persistence to a thinner XCP/BTC venue: a Dex-Trade outage previously discarded a successful
-    // Coinbase quote and left all of today's BTC dispenses without USD values.
     const btcUsd = await fetchCoinbaseSpot("BTC-USD");
     const day = isoDay(now);
-    const rows: PriceWrite[] = [
+    await upsertPrices(env.CORE_DB, [
       {
         day,
         currency: "BTC",
@@ -289,46 +188,7 @@ export async function crawlSpotPrices(env: Env): Promise<Record<string, unknown>
         derivationDepth: 0,
         selectionReason: "same_day_spot_fallback",
       },
-    ];
-    let xcp: DexTradeObservation | null = null;
-    let xcpError: string | null = null;
-    try {
-      xcp = await fetchDexTradeMarket("XCPBTC");
-      await upsertDexTradeObservation(env.CORE_DB, xcp);
-      // Held to the same evidence bar as the on-chain edge. Until now this
-      // wrote tier 2 on ANY successful fetch — a single execution of any size —
-      // while the chain's own median had to clear ten fills and a hundred XCP to
-      // reach the same tier. The floor was measured against thin ON-CHAIN days
-      // and never asked of an exchange, though a one-print ticker has precisely
-      // the same failure mode: one trade at whatever price someone took.
-      //
-      // Only the volume half can apply; a latest-execution ticker is one trade
-      // by construction, and that is itself the point. Failing the bar demotes
-      // rather than deletes, exactly as a thin on-chain day falls to the thin
-      // tier — no day loses its price, it just stops outranking better evidence.
-      const spotQualified = xcp.latestVolume >= SPOT_MIN_VOLUME_XCP;
-      rows.push({
-        day,
-        currency: "XCP",
-        usd: xcp.price * btcUsd,
-        source: "dextrade_xcpbtc_spot",
-        observedDay: day,
-        fidelity: spotQualified ? 2 : 1,
-        priceKind: "derived",
-        derivationDepth: 1,
-        selectionReason: spotQualified ? "same_day_spot_fallback" : "same_day_spot_below_liquidity_floor",
-      });
-    } catch (error) {
-      xcpError = error instanceof Error ? error.message : String(error);
-    }
-    let pepecash: DexTradeObservation | null = null;
-    try {
-      pepecash = await fetchDexTradeMarket("PEPECASHBTC");
-      await upsertDexTradeObservation(env.CORE_DB, pepecash);
-    } catch {
-      // PEPECASH is thin; lack of a fresh execution must not block BTC/XCP maintenance.
-    }
-    await upsertPrices(env.CORE_DB, rows);
+    ]);
     const chainObservations = await refreshDayMarketObservations(env, day);
     const chainDay = await refreshDayXcpUsd(env, day);
     const dayStart = now - (now % DAY);
@@ -338,9 +198,6 @@ export async function crawlSpotPrices(env: Env): Promise<Record<string, unknown>
     return {
       day,
       BTC: btcUsd,
-      XCP: xcp ? xcp.price * btcUsd : null,
-      xcp_error: xcpError,
-      dextrade_observations: [xcp?.pair, pepecash?.pair].filter(Boolean),
       chain_observations: chainObservations,
       chain_day: chainDay,
       priced_rows: applied.meta.rows_written ?? 0,
@@ -348,34 +205,6 @@ export async function crawlSpotPrices(env: Env): Promise<Record<string, unknown>
   } catch (error) {
     return { err: error instanceof Error ? error.message : String(error) };
   }
-}
-
-async function upsertDexTradeObservation(db: D1Database, observation: DexTradeObservation): Promise<void> {
-  const baseCurrency = observation.pair.slice(0, -3);
-  await db
-    .prepare(
-      `INSERT INTO market_price_observations(
-    day,base_currency,quote_currency,source,venue,price,volume_base,trades,first_time,last_time,method
-  ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
-  ON CONFLICT(day,base_currency,quote_currency,source,venue) DO UPDATE SET
-    price=excluded.price,volume_base=excluded.volume_base,trades=excluded.trades,
-    first_time=excluded.first_time,last_time=excluded.last_time,method=excluded.method
-  WHERE excluded.last_time>COALESCE(market_price_observations.last_time,0)`,
-    )
-    .bind(
-      isoDay(observation.latestTime),
-      baseCurrency,
-      "BTC",
-      "dex-trade",
-      "cex",
-      observation.latestPrice,
-      observation.latestVolume,
-      1,
-      observation.latestTime,
-      observation.latestTime,
-      "latest_observed_execution",
-    )
-    .run();
 }
 
 const DERIVED_FRESH_DAYS = 7;
@@ -440,17 +269,6 @@ const DERIVED_FRESH_DAYS = 7;
  */
 const MARKET_EDGE_MIN_VOLUME_XCP = 50;
 const MARKET_EDGE_MIN_PARTITIONS = 5;
-
-/**
- * The exchange spot's own volume bar, deliberately NOT the on-chain constant it used to share.
- *
- * Both are "XCP behind the quote", but they count incomparable things: the on-chain floor measures a
- * whole day's aggregate across many fills, and a latest-execution ticker is one trade by
- * construction. Now that the on-chain leg is 50, sharing it would silently demand a single Dex-Trade
- * print of 50 XCP and retune the spot tier as a side effect of a sweep that never measured it. The
- * bar stays where it was measured; failing it demotes rather than deletes, exactly as before.
- */
-const SPOT_MIN_VOLUME_XCP = 1;
 
 const observationDay = (alias: string, scoped: boolean) => (scoped ? "?1" : `date(${alias}.block_time,'unixepoch')`);
 
@@ -735,6 +553,7 @@ export const BUILD_OBSERVED_USD_SQL = `INSERT INTO prices(day,currency,usd,sourc
     NULLIF(trades,0),1,NULLIF(volume_base,0),'not_evaluated','direct_aggregate_usd' FROM market_price_observations
   WHERE base_currency IN ('BTC','XCP') AND quote_currency='USD'
     AND source='coinmarketcap' AND venue='aggregate' AND price>0
+    AND (base_currency<>'XCP' OR day<'${EXCHANGE_XCP_PRICES_END}')
   ON CONFLICT(day,currency) DO UPDATE SET usd=excluded.usd,source=excluded.source,
     observed_day=excluded.observed_day,fidelity=excluded.fidelity,policy_version=excluded.policy_version,
     price_kind=excluded.price_kind,age_days=excluded.age_days,derivation_depth=excluded.derivation_depth,
@@ -749,7 +568,8 @@ export const PRUNE_OBSERVED_USD_SQL = `DELETE FROM prices
     SELECT 1 FROM market_price_observations observation
     WHERE observation.day=prices.day AND observation.base_currency=prices.currency
       AND observation.quote_currency='USD'
-      AND observation.source='coinmarketcap' AND observation.venue='aggregate' AND observation.price>0)`;
+      AND observation.source='coinmarketcap' AND observation.venue='aggregate' AND observation.price>0
+      AND (observation.base_currency<>'XCP' OR observation.day<'${EXCHANGE_XCP_PRICES_END}'))`;
 
 /** Zaif XCP/JPY daily VWM through the official ECB cross (EUR/USD ÷ EUR/JPY, ≤4-day weekend carry) —
  *  the best-measured XCP source in the audit (0.032 median |ln err| vs CMC; ranked-Zaif-first beat
@@ -773,7 +593,7 @@ export const BUILD_ZAIF_XCP_USD_SQL = `INSERT INTO prices(day,currency,usd,sourc
       WHERE j.source='ecb' AND j.venue='reference' AND j.base_currency='EUR' AND j.quote_currency='JPY'
         AND j.day<=z.day AND j.day>=date(z.day,'-4 days') ORDER BY j.day DESC LIMIT 1)
   WHERE z.source='zaif' AND z.venue='cex' AND z.base_currency='XCP' AND z.quote_currency='JPY'
-    AND z.price>0 AND usd_leg.price>0 AND jpy_leg.price>0
+    AND z.price>0 AND usd_leg.price>0 AND jpy_leg.price>0 AND z.day<'${EXCHANGE_XCP_PRICES_END}'
   ON CONFLICT(day,currency) DO UPDATE SET usd=excluded.usd,source=excluded.source,
     observed_day=excluded.observed_day,fidelity=excluded.fidelity,policy_version=excluded.policy_version,
     price_kind=excluded.price_kind,age_days=excluded.age_days,derivation_depth=excluded.derivation_depth,
@@ -788,7 +608,7 @@ export const PRUNE_ZAIF_XCP_USD_SQL = `DELETE FROM prices
   WHERE currency='XCP' AND source='zaif_vwm' AND NOT EXISTS (
     SELECT 1 FROM market_price_observations z
     WHERE z.source='zaif' AND z.venue='cex' AND z.base_currency='XCP' AND z.quote_currency='JPY'
-      AND z.day=prices.day AND z.price>0
+      AND z.day=prices.day AND z.price>0 AND z.day<'${EXCHANGE_XCP_PRICES_END}'
       AND EXISTS (SELECT 1 FROM market_price_observations u
         WHERE u.source='ecb' AND u.venue='reference' AND u.base_currency='EUR' AND u.quote_currency='USD'
           AND u.day<=z.day AND u.day>=date(z.day,'-4 days'))
