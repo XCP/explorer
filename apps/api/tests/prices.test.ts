@@ -1020,3 +1020,53 @@ test("a well-spread day carrying too little money stays on the thin tier", () =>
   );
   db.close();
 });
+
+test("exchange and aggregator prices stop counting for XCP once its exchanges delist it", () => {
+  const db = fixture();
+  db.exec(`
+    INSERT INTO market_price_observations(day,base_currency,quote_currency,source,venue,price,volume_base,trades,first_time,last_time,method) VALUES
+      ('2026-10-21','XCP','USD','coinmarketcap','aggregate',4.9,10,0,NULL,NULL,'latest_quote'),
+      ('2026-12-17','XCP','USD','coinmarketcap','aggregate',1.822347,10,0,NULL,NULL,'latest_quote'),
+      ('2026-12-17','BTC','USD','coinmarketcap','aggregate',44700,10,0,NULL,NULL,'latest_quote'),
+      ('2026-12-17','XCP','JPY','zaif','cex',100,11,2,NULL,NULL,'live_poll_vwm'),
+      ('2026-12-17','EUR','USD','ecb','reference',1.10,0,0,NULL,NULL,'reference_rate'),
+      ('2026-12-17','EUR','JPY','ecb','reference',160,0,0,NULL,NULL,'reference_rate'),
+      ('2026-12-17','XCP','BTC','counterparty','market',0.0000574,22,3,NULL,NULL,'volume_weighted_median');
+    INSERT INTO prices(day,currency,usd,source,observed_day,fidelity) VALUES
+      ('2026-12-17','BTC',45000,'coinbase','2026-12-17',3),
+      ('2026-12-17','XCP',1.822347,'coinmarketcap_aggregate','2026-12-17',2),
+      ('2026-12-18','XCP',0.61,'zaif_vwm','2026-12-18',2);
+  `);
+  for (const sql of [
+    BUILD_OBSERVED_USD_SQL,
+    PRUNE_OBSERVED_USD_SQL,
+    PRUNE_ZAIF_XCP_USD_SQL,
+    BUILD_ZAIF_XCP_USD_SQL,
+    PRUNE_XCP_USD_SQL,
+    BUILD_XCP_USD_SQL,
+    BUILD_THIN_XCP_USD_SQL,
+  ])
+    db.exec(sql);
+  assert.deepEqual(
+    db
+      .prepare(`SELECT day,ROUND(usd,3) usd,source FROM prices WHERE currency='XCP' AND day>='2026-10-01' ORDER BY day`)
+      .all()
+      .map((row) => ({ ...row })),
+    [
+      // Recorded while exchanges still traded it: kept.
+      { day: "2026-10-21", usd: 4.9, source: "coinmarketcap_aggregate" },
+      // Three thin fills on the chain beat a figure with no market behind it.
+      { day: "2026-12-17", usd: 2.583, source: "market_vwm_thin" },
+    ],
+  );
+  // The observations themselves are not deleted.
+  assert.equal(
+    db
+      .prepare(
+        `SELECT COUNT(*) n FROM market_price_observations WHERE day='2026-12-17' AND source IN ('coinmarketcap','zaif')`,
+      )
+      .get()?.n,
+    3,
+  );
+  db.close();
+});

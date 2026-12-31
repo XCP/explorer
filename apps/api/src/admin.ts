@@ -21,13 +21,7 @@ import { crawlTokenscanCollections } from "#api/indexer/tokenscan-collections";
 import { syncCounterTags } from "#api/indexer/counters";
 import { buildScamAttribution } from "#api/indexer/emblem-scam";
 import { buildTrades, reconcileDirtyEmblemTrades } from "#api/indexer/trades";
-import {
-  crawlPrices,
-  crawlSpotPrices,
-  crawlMarketQuotes,
-  applyTradeUsd,
-  importDexTradeHistory,
-} from "#api/indexer/prices";
+import { crawlPrices, crawlSpotPrices, applyTradeUsd } from "#api/indexer/prices";
 import { curatedList, curatedUpsert, curatedDelete } from "#api/queries/curated";
 import { requireAdmin } from "#api/middleware/admin-auth";
 import { boundedInteger, optionalBoundedInteger } from "#api/http/numbers";
@@ -336,20 +330,6 @@ admin.post("/admin/crawl-prices", async (c) => {
 
 admin.post("/admin/crawl-spot-prices", async (c) => {
   return c.json(await crawlSpotPrices(c.env));
-});
-
-// Manual trigger for the CMC latest-quote + Zaif live-tape poll (also cron-gated every ~36 blocks).
-admin.post("/admin/crawl-market-quotes", async (c) => {
-  return c.json(await crawlMarketQuotes(c.env));
-});
-
-// One-shot/refreshable import of Dex-Trade's daily XCP/BTC candles as venue=cex observations.
-admin.post("/admin/import-dextrade-history", async (c) => {
-  try {
-    return c.json(await importDexTradeHistory(c.env));
-  } catch (error) {
-    return c.json({ error: error instanceof Error ? error.message : "Dex-Trade import failed" }, 500);
-  }
 });
 
 // Map trades onto the price calendar (fills usd_value). Loop until {done:true}.

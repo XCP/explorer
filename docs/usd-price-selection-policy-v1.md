@@ -28,7 +28,11 @@ equal-fidelity winner.
 - Coinbase spot is a same-day fallback, never a historical backfill.
 - CoinMarketCap is a direct observed aggregate USD close and remains the broad XCP/USD history and early BTC/USD
   history.
-- Dex-trade spot is a latest-execution cross-rate used only for today's operational coverage.
+- Dex-trade spot is a latest-execution cross-rate used only for today's operational coverage. Dex-Trade delisted XCP in
+  October 2026 and is no longer fetched; the days it already priced keep their rows and their rank.
+- From 2026-10-22 no exchange or aggregator price is selected for XCP. Zaif, the last exchange, ends trading on
+  2027-01-22, and an aggregator without an active market repeats its last figure. The live Zaif and CoinMarketCap XCP
+  polls are retired; recorded observations stay on file (`EXCHANGE_XCP_PRICES_END`).
 - Burn VWM and DEX VWM are derived XCP/BTC × BTC/USD paths. They remain below direct USD observations.
 - Observation count, venue count, volume, age, path depth, and disagreement are retained or derivable evidence, but
   version 1 does not introduce post-hoc thresholds based on the observed diagnostic results.
