@@ -99,14 +99,19 @@ export const VERIFICATION_BACKSTOP_WINDOW = 40;
  * Ask for the outputs a reader is about to act on to be re-checked, highest value first. Rate limiting
  * is inherent rather than bookkept: a row already requested sits at the sentinel and a freshly verified
  * one is inside the window, so both fall outside this predicate and a refresh loop writes nothing.
+ *
+ * The page is joined, not matched with `(txid,vout) IN (...)`: D1 planned that form as a scan of every
+ * output in the table (817,000 rows per recovery read, holding the database for seconds). The SQLite
+ * our tests run on plans it as a seek, so only a query plan taken on D1 shows the scan.
  */
 export const RECOVERY_REQUEST_REVERIFY_SQL = `
   UPDATE recovery_outputs SET chain_checked_at=${REVERIFY_REQUESTED}
-   WHERE (txid,vout) IN (
+    FROM (
      SELECT txid,vout FROM recovery_outputs INDEXED BY recovery_outputs_address
       WHERE recovery_address=? AND classification='recoverable'
         AND chain_checked_at>=1 AND chain_checked_at<=?
-      ORDER BY value_sats DESC,txid,vout LIMIT ?)`;
+      ORDER BY value_sats DESC,txid,vout LIMIT ?) AS due
+   WHERE recovery_outputs.txid=due.txid AND recovery_outputs.vout=due.vout`;
 
 /** Fire-and-forget: a verification request must never fail or delay the page that triggered it. */
 export async function requestAddressReverification(env: Env, address: string, limit: number): Promise<void> {

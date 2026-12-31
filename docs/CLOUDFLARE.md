@@ -28,7 +28,8 @@ maintained internal links use the apex.
 - Valid read-only web documents skip Super Bot Fight Mode only. Targeted custom rules, Managed WAF, and rate limiting
   still run. This prevents Cloudflare's automated-traffic classifier from placing a challenge in ordinary navigation.
 - A datacenter-ASN Managed Challenge remains, with exact exceptions for verified bots, machine-readable APIs, media,
-  health checks, and Access-protected admin traffic.
+  health checks, and Access-protected admin traffic. The wallet's recovery tool (`/addresses/1…/recovery` and
+  `/recoveries` on `api.xcp.io`) is exempt here and from Super Bot Fight Mode: it cannot answer a challenge.
 - Public API and CDN exceptions skip only Super Bot Fight Mode; they do not bypass managed WAF generally.
 - Web document sweeps above 600 requests/minute/IP/colo receive plain-text `429` for ten minutes instead of a CAPTCHA.
 - The API's separate 600/minute/client/route-family Worker budget remains observe-only pending a longer baseline.

@@ -96,6 +96,18 @@ test("reader requests seek the address index instead of the global stale-output 
     true,
     details.join("\n"),
   );
+  assert.equal(
+    details.some((detail) => detail.startsWith("SEARCH recovery_outputs USING PRIMARY KEY (txid=? AND vout=?)")),
+    true,
+    `the rows to update are found by key\n${details.join("\n")}`,
+  );
+  assert.equal(
+    details.some((detail) => detail.startsWith("SCAN recovery_outputs")),
+    false,
+    `nothing walks the whole table\n${details.join("\n")}`,
+  );
+  // The plan above cannot catch this one: D1 scans the table for a row-value IN that this SQLite seeks.
+  assert.equal(/\(\s*txid\s*,\s*vout\s*\)\s+IN/i.test(RECOVERY_REQUEST_REVERIFY_SQL), false);
 });
 
 test("a requested output outranks the rolling backstop but never a new import", () => {
