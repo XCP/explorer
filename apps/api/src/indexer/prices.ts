@@ -819,6 +819,8 @@ export async function crawlPrices(env: Env): Promise<Record<string, unknown>> {
         rows = await cbWindow(cfg.product, cursor, end);
       } catch (e) {
         out[`${cur}_err`] = String(e).slice(0, 60);
+        // The run is not marked done without this product, so say why: it stalled unseen for days.
+        console.error({ event: "price_history_error", currency: cur, error: String(e).slice(0, 200) });
         break;
       }
       if (rows.length) {
