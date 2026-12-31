@@ -261,12 +261,7 @@ export function DispenserStorefront({
               {d.source && <ClickCopy label="copy address" value={d.source} />}
               <ClickCopy label="copy amount" value={fromSatsExact(priceSats, 1) ?? ""} />
               {d.asset && (
-                <a
-                  className="txbtn buy"
-                  href={`https://xcpdex.com/${d.asset}`}
-                  target="_blank"
-                  rel="noopener"
-                >
+                <a className="txbtn buy" href={`https://xcpdex.com/${d.asset}`} target="_blank" rel="noopener">
                   Buy on xcpdex ↗
                 </a>
               )}
