@@ -170,7 +170,11 @@ export async function crawlAssetSupply(env: Env): Promise<Record<string, unknown
   const fullRepairBlock = Number.parseInt(fullRepairValue ?? "0", 10);
   const fairmintersFull =
     fullRepairValue === null || tip < fullRepairBlock || tip - fullRepairBlock >= FAIRMINTER_FULL_REPAIR_INTERVAL;
-  const fairminters = await refreshFairminters(db, fairmintersFull ? null : todo);
+  let fairminters = 0;
+  if (fairmintersFull) fairminters = await refreshFairminters(db, null);
+  else
+    for (let index = 0; index < todo.length; index += 90)
+      fairminters += await refreshFairminters(db, todo.slice(index, index + 90));
   if (fairmintersFull) await setCoreState(db, "fairminters_full_repair_block", tip);
   // Delete only the processed dirty IDs after the asset-scoped dependent projection succeeds so
   // concurrent replay enqueues into asset_supply_dirty are never overwritten or dropped.

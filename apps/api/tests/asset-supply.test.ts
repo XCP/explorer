@@ -12,6 +12,7 @@ class Statement {
     private readonly sql: string,
   ) {}
   bind(...values: unknown[]) {
+    if (values.length > 100) throw new Error("D1_ERROR: too many SQL variables");
     this.values = values;
     return this;
   }
@@ -182,6 +183,22 @@ test("compact supply maintenance is exact, queued by identity, and updates deriv
     { ...sqlite.prepare(`SELECT earned_quantity,paid_quantity FROM fairminters WHERE tx_index=20`).get() },
     { earned_quantity: "4", paid_quantity: "1" },
   );
+});
+
+test("a queue longer than D1's SQL-variable ceiling drains and still refreshes every fairminter", async () => {
+  const sqlite = supplyFixture();
+  const core = d1(sqlite);
+  const queue = sqlite.prepare(`INSERT INTO asset_supply_dirty VALUES(?)`);
+  // One fairminter's asset lands in the first slice and the other's in the last.
+  sqlite.exec(`UPDATE fairminters SET asset_id=250 WHERE tx_index=20`);
+  for (let id = 2; id <= 252; id++) queue.run(id);
+
+  const result = await crawlAssetSupply({ CORE_DB: core } as Env);
+
+  assert.equal(result.recomputed, 251);
+  assert.equal(result.queue_remaining, 0);
+  assert.equal(result.fairminters, 2);
+  assert.equal(sqlite.prepare(`SELECT value FROM core_state WHERE key='asset_derived_tip'`).get()?.value, "100");
 });
 
 function auditAssetWrites(sqlite: DatabaseSync): () => number {
