@@ -235,6 +235,41 @@ test("the spread follows each early collection through 2021 and to the past year
   assert.ok(!spread.collections.some(({ tag }) => tag === "fake-rare"));
 });
 
+test("last year prices the same cards against 2021, whatever else sold", () => {
+  const sale = (assetId: number, year: number, usd: number): CardSale => ({
+    assetId,
+    at: Date.UTC(year, 5, 1) / 1000,
+    venue: "dex",
+    currency: "XCP",
+    total: 1,
+    usd,
+    quantity: 1,
+    buyer: 1,
+    seller: 2,
+  });
+  const ids = [1, 2, 3, 4, 5, 6, 7];
+  const { last_year } = cardMarketReport({
+    cards: new Map(
+      ids.map((id) => [id, { asset: `CARD${id}`, tags: id < 7 ? ["rare-pepe"] : ["few"], copies: 10, made: 10 }]),
+    ),
+    rarePepes: [],
+    sales: [
+      ...[1, 2, 3, 4, 5, 7].map((id) => sale(id, 2021, 100)),
+      sale(6, 2021, 90_000),
+      sale(1, 2025, 50),
+      ...[1, 2, 3, 4, 5, 7].map((id) => sale(id, 2026, 10)),
+    ],
+    bitcoin: [],
+    stamps: { art: 0, makers: 0, months: [] },
+    now: Date.UTC(2027, 2, 1) / 1000,
+  });
+  assert.equal(last_year.year, 2026);
+  assert.deepEqual(last_year.same_cards, [{ tag: "rare-pepe", cards: 5, then_usd: 500, now_usd: 50 }]);
+  const before = Object.fromEntries(last_year.cards.map((card) => [card.asset, card.before_usd]));
+  assert.equal(before.CARD1, 50);
+  assert.equal(before.CARD2, null);
+});
+
 test("a Digirare sale counts once confirmed and is refused when malformed", () => {
   const row = { txid: "a", asset: "X", buyer: "b", seller: "s", price_sats: 1, confirmed_at: 5 };
   assert.equal(parseDigirareFill(row)?.confirmedAt, 5);

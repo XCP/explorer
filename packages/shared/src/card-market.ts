@@ -64,7 +64,9 @@ export interface CardMarketCard {
   typical_usd: number;
   last_usd: number;
   last_at: number;
-  /** Typical price against the twelve months before. Null with too few sales to say. */
+  /** Typical price over the span before. Null without a sale then. */
+  before_usd: number | null;
+  /** Typical price against the span before. Null with too few sales to say. */
   change_pct: number | null;
 }
 
@@ -81,6 +83,13 @@ export interface CardMarketReport {
   totals: { sales: number; usd: number; cards: number; buyers: number };
   /** The twelve months to generated_at, and the twelve before. */
   recent: { current: CardMarketPeriod; previous: CardMarketPeriod; cards: CardMarketCard[] };
+  /** The last full calendar year: its biggest cards, and the same cards priced in 2021 and then. */
+  last_year: {
+    year: number;
+    cards: CardMarketCard[];
+    /** One of each card that sold in both years, by collection, where there are enough to compare. */
+    same_cards: { tag: string; cards: number; then_usd: number; now_usd: number }[];
+  };
   years: CardMarketYear[];
   months: CardMarketMonth[];
   quarters: CardMarketQuarter[];
