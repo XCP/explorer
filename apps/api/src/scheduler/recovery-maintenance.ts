@@ -1,4 +1,5 @@
 import type { Env } from "#api/env";
+import { refreshCardMarket } from "#api/card-market/refresh";
 import { runCoreAddressSignalsStep } from "#api/indexer/core-address-signals";
 import { maybeRefreshAddressReputations } from "#api/indexer/address-reputation";
 import { refreshCollectionCandidates } from "#api/queries/candidates";
@@ -27,6 +28,9 @@ export async function runRecoveryMaintenance(env: Env): Promise<boolean> {
       // Proactively warm /v2/vaults every ~5h so its 7-query Emblem overview never runs cold on HTTP.
       const vaults = await runScheduledJob("refreshVaultsCache", () => refreshVaultsCache(env));
       if (vaults?.refreshed) return;
+      // Reads every card sale twice a day for /v2/card-market, so it also gets an invocation of its own.
+      const cards = await runScheduledJob("refreshCardMarket", () => refreshCardMarket(env));
+      if (cards?.refreshed) return;
       // Classifier upgrades are rare and R2-backed. Give their bounded queue first use of the recovery
       // invocation so a slow, unrelated CORE_DB projection cannot delay newly proven Bitcoin outputs.
       await runScheduledJob("reclassifyRecoveryOutputs", () => reclassifyRecoveryOutputs(env, 50));

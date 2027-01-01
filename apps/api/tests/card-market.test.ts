@@ -1,0 +1,200 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { priceIndex } from "#api/card-market/price-index";
+import { CARD_MARKET_CACHE_KEY, CARD_MARKET_SALES_CACHE_KEY, refreshCardMarket } from "#api/card-market/refresh";
+import { resales, type CardSale } from "#api/card-market/report";
+import { parseDigirareFill } from "#api/integrations/digirare";
+import type { CardMarketReport, CardMarketSalesPlot } from "@xcp/shared/card-market";
+
+class Statement {
+  private values: unknown[] = [];
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly sql: string,
+  ) {}
+  bind(...values: unknown[]) {
+    this.values = values;
+    return this;
+  }
+  async all<T>() {
+    return { results: this.db.prepare(this.sql).all(...(this.values as never[])) as T[] };
+  }
+  async first<T>() {
+    return (this.db.prepare(this.sql).get(...(this.values as never[])) as T | undefined) ?? null;
+  }
+  async run() {
+    this.db.prepare(this.sql).run(...(this.values as never[]));
+  }
+}
+
+function database(): DatabaseSync {
+  const db = new DatabaseSync(":memory:");
+  db.exec(`
+    CREATE TABLE cache(key TEXT PRIMARY KEY,body TEXT NOT NULL,ctype TEXT,expires_at INTEGER,refreshing_until INTEGER DEFAULT 0);
+    CREATE TABLE collection_membership_evidence(entity_id INTEGER,tag TEXT,source TEXT);
+    CREATE TABLE entity_dictionary(entity_id INTEGER PRIMARY KEY,entity_type TEXT,entity_key TEXT);
+    CREATE TABLE asset_dictionary(asset_id INTEGER PRIMARY KEY,asset TEXT);
+    CREATE TABLE asset_signals(asset_id INTEGER PRIMARY KEY,supply REAL,low_quality INTEGER);
+    CREATE TABLE assets(asset_id INTEGER PRIMARY KEY,issuer_id INTEGER,supply_normalized TEXT);
+    CREATE TABLE address_dictionary(address_id INTEGER PRIMARY KEY,address TEXT);
+    CREATE TABLE prices(currency TEXT,day TEXT,usd REAL);
+    CREATE TABLE tags(entity_id INTEGER,tag TEXT,source TEXT);
+    CREATE TABLE trades(venue TEXT,ref TEXT,asset_id INTEGER,block_time INTEGER,quantity REAL,currency TEXT,total REAL,
+      usd_value REAL,buyer_id INTEGER,seller_id INTEGER,tx_hash BLOB,sale_class TEXT);
+    INSERT INTO asset_dictionary VALUES(1,'RAREPEPE'),(2,'TOKEN'),(3,'FAKED'),(4,'LOOSE'),(5,'A5');
+    INSERT INTO entity_dictionary SELECT asset_id,'asset',asset FROM asset_dictionary;
+    INSERT INTO collection_membership_evidence VALUES
+      (1,'rare-pepe','collection'),(1,'rare-pepe','tokenscan'),(2,'rare-pepe','collection'),(3,'rare-pepe','collection');
+    INSERT INTO asset_signals VALUES(1,298,0),(2,5000000,0),(3,100,1),(4,1,0);
+    INSERT INTO assets VALUES(5,7,'1');
+    INSERT INTO address_dictionary VALUES(10,'maker'),(11,'buyer');
+    INSERT INTO tags VALUES(5,'stamp','computed');
+  `);
+  return db;
+}
+const env = (db: DatabaseSync) =>
+  ({
+    CORE_DB: {
+      prepare: (sql: string) => new Statement(db, sql),
+      batch: async (statements: Statement[]) => {
+        for (const statement of statements) await statement.run();
+      },
+    },
+  }) as unknown as Parameters<typeof refreshCardMarket>[0];
+const DAY = 86_400;
+const now = Math.floor(Date.now() / 1000);
+const day = (at: number) => new Date(at * 1000).toISOString().slice(0, 10);
+
+test("the report counts each single-card sale once, across venues", async () => {
+  const db = database();
+  db.prepare(`INSERT INTO prices VALUES('BTC',?,100000)`).run(day(now - 2 * DAY));
+  const add = db.prepare(`INSERT INTO trades VALUES(?,?,?,?,?,'XCP',?,?,?,?,?,?)`);
+  const sale = (ref: string, over: Partial<Record<string, unknown>> = {}) => {
+    const row = {
+      venue: "dex",
+      asset: 1,
+      at: now - 5 * DAY,
+      q: 1,
+      total: 10,
+      usd: 50,
+      b: 11,
+      s: 10,
+      tx: null,
+      c: null,
+      ...over,
+    };
+    add.run(
+      row.venue as string,
+      ref,
+      row.asset as number,
+      row.at as number,
+      row.q as number,
+      row.total as number,
+      row.usd as number,
+      row.b as number,
+      row.s as number,
+      row.tx as null,
+      row.c as null,
+    );
+  };
+  sale("plain");
+  sale("two", { q: 2, usd: 300, total: 60 });
+  sale("to-self", { b: 10 });
+  sale("bundle", { venue: "emblem", c: "bundle" });
+  sale("scam", { venue: "emblem", c: "scam_empty" });
+  sale("vault", { venue: "emblem", c: "real", usd: 1_000 });
+  sale("fungible", { asset: 2 });
+  sale("low-quality", { asset: 3 });
+  sale("not-a-card", { asset: 4 });
+  // The same Digirare sale, seen on chain as a private deal.
+  sale("seen-twice", { venue: "otc", c: "likely", tx: new Uint8Array(32).fill(0xab) });
+  sale("stamp", { asset: 5, usd: 20 });
+  const fill = {
+    txid: "ab".repeat(32),
+    asset: "RAREPEPE",
+    buyer: "buyer",
+    seller: "maker",
+    sats: 1_000_000,
+    confirmedAt: now - 2 * DAY,
+  };
+  assert.deepEqual(await refreshCardMarket(env(db), async () => [fill]), { refreshed: true });
+
+  const read = <T>(key: string) =>
+    (JSON.parse((db.prepare(`SELECT body FROM cache WHERE key=?`).get(key) as { body: string }).body) as { result: T })
+      .result;
+  const report = read<CardMarketReport>(CARD_MARKET_CACHE_KEY);
+  assert.deepEqual(report.totals, { sales: 4, usd: 2_350, cards: 1, buyers: 1 });
+  const sums = report.years.reduce((total, year) => total.map((n, i) => n + year.sales[i]!), [0, 0, 0, 0]);
+  assert.deepEqual(sums, [2, 0, 1, 1]);
+  assert.equal(report.recent.cards[0]?.asset, "RAREPEPE");
+  assert.equal(report.recent.cards[0]?.last_usd, 1_000);
+  assert.equal(report.recent.cards[0]?.change_pct, null);
+  assert.equal(report.rare_pepe_editions.find((band) => band.from === 101)?.cards, 1);
+  assert.equal(report.rare_pepe_editions.at(-1)?.cards, 1);
+  assert.equal(report.stamps.art, 1);
+  assert.equal(report.stamps.usd, 20);
+  const plot = read<CardMarketSalesPlot>(CARD_MARKET_SALES_CACHE_KEY);
+  assert.equal(atob(plot.points).length % 4, 0);
+
+  assert.deepEqual(await refreshCardMarket(env(db), async () => []), { refreshed: false });
+});
+
+test("a failed build keeps the last report and waits before trying again", async () => {
+  const db = database();
+  db.prepare(`INSERT INTO cache VALUES(?,'{"result":"last"}','application/json',1,0)`).run(CARD_MARKET_CACHE_KEY);
+  const down = async () => Promise.reject(new Error("down"));
+  await assert.rejects(refreshCardMarket(env(db), down), /down/);
+  assert.deepEqual(await refreshCardMarket(env(db), down), { refreshed: false });
+  const row = db.prepare(`SELECT body FROM cache WHERE key=?`).get(CARD_MARKET_CACHE_KEY) as { body: string };
+  assert.equal(row.body, '{"result":"last"}');
+});
+
+test("the price index follows each card's own price, not which cards sold", () => {
+  const sales = [];
+  // Every card doubles each quarter, while cheaper cards take over the selling.
+  for (let card = 1; card <= 30; card++) {
+    for (let quarter = Math.floor(card / 10); quarter < 5; quarter++) {
+      sales.push({ assetId: card, quarter, usdEach: (1_000 / card ** 2) * 2 ** quarter });
+    }
+  }
+  const index = priceIndex(sales, 4, 5);
+  assert.equal(Math.round(index.get(4)!), 100);
+  assert.equal(Math.round(index.get(3)!), 50);
+  assert.equal(Math.round(index.get(1)! * 10), 125);
+  assert.equal(priceIndex(sales, 4, 1_000).size, 0);
+});
+
+test("a resale needs the same wallet, the same card and more than a day", () => {
+  const sale = (at: number, seller: number, buyer: number, usd: number, assetId = 1): CardSale => ({
+    assetId,
+    at,
+    venue: "dex",
+    currency: "XCP",
+    total: 1,
+    usd,
+    quantity: 1,
+    buyer,
+    seller,
+  });
+  assert.deepEqual(
+    resales([
+      sale(0, 1, 2, 10),
+      sale(1_000, 3, 4, 10, 2),
+      sale(2_000, 4, 5, 90, 2),
+      sale(3 * DAY, 2, 6, 15),
+      sale(9 * DAY, 6, 7, 15),
+    ]),
+    [
+      { at: 3 * DAY, profit: true },
+      { at: 9 * DAY, profit: false },
+    ],
+  );
+});
+
+test("a Digirare sale counts once confirmed and is refused when malformed", () => {
+  const row = { txid: "a", asset: "X", buyer: "b", seller: "s", price_sats: 1, confirmed_at: 5 };
+  assert.equal(parseDigirareFill(row)?.confirmedAt, 5);
+  assert.equal(parseDigirareFill({ ...row, confirmed_at: null }), null);
+  assert.throws(() => parseDigirareFill({ ...row, price_sats: "1" }));
+});
