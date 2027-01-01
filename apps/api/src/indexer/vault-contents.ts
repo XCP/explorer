@@ -6,7 +6,8 @@
  *
  * Per vault we compute, purely from on-chain history:
  *   - funded / vault_kind  — did a COUNTERPARTY card ever arrive, and was it one card (single), several
- *                            different cards (multi = a bundle), or none? None ⇒ 'foreign': Emblem is
+ *                            different cards (multi = a bundle), or none? Once a vault has sold, only what it
+ *                            held at its first sale counts: later arrivals are airdrops, not contents. None ⇒ 'foreign': Emblem is
  *                            multi-chain, so an empty-to-us BTC address usually means the value lives on
  *                            another chain (Namecoin, Ordinals, BTC, LTC, …) — NOT a scam, just out of our
  *                            Counterparty scope (Emblem's own /meta values/fraud fields are the tiebreaker).
@@ -25,6 +26,7 @@ import {
   selectVaultContentBatch,
   type VaultContentRow,
 } from "#api/indexer/vault-content-queue";
+import { holdingsAtFirstSale } from "#api/indexer/vault-first-sale";
 
 interface Classification {
   vault_kind: "single" | "multi" | "foreign";
@@ -138,14 +140,14 @@ export async function classifyVaults(env: Env): Promise<Record<string, unknown>>
            CROSS JOIN sends send INDEXED BY idx_sends_source_address
              ON send.source_address_id=vault.btc_address_id
          )
-         SELECT source.address,outbound.block_time,destination.address destination
+         SELECT source.address,asset.asset,outbound.block_time,destination.address destination
          FROM outbound
          JOIN address_dictionary source ON source.address_id=outbound.address_id
          JOIN address_dictionary destination ON destination.address_id=outbound.destination_id
          JOIN asset_dictionary asset ON asset.asset_id=outbound.asset_id
          WHERE asset.asset<>'XCP'
          ORDER BY outbound.address_id,outbound.block_time,outbound.event_index`,
-        ).all<{ address: string; block_time: number; destination: string }>()
+        ).all<{ address: string; asset: string; block_time: number; destination: string }>()
       ).results || [];
 
     // Outbound SWEEPS are ALSO a crack — a sweep moves EVERYTHING out of the address at once (no per-asset
@@ -187,11 +189,18 @@ export async function classifyVaults(env: Env): Promise<Record<string, unknown>>
     for (const r of outRows) noteCrack(r.address, r.block_time, r.destination);
     for (const r of sweepRows) noteCrack(r.address, r.block_time, r.destination);
 
-    const classify = (address: string): Classification => {
+    // Universe of COUNTERPARTY cards ever associated with a vault (funded in OR still held).
+    const everIn = (address: string): Set<string> =>
+      new Set<string>([...(funded.get(address)?.keys() ?? []), ...(held.get(address)?.keys() ?? [])]);
+    const atFirstSale = await holdingsAtFirstSale(
+      env.CORE_DB,
+      rows.filter((row) => everIn(row.btc_address).size > 1).map((row) => row.rowid),
+    );
+
+    const classify = ({ rowid, btc_address: address }: VaultContentRow): Classification => {
       const inb = funded.get(address);
       const bal = held.get(address);
-      // Universe of COUNTERPARTY cards ever associated with this vault (funded in OR still held).
-      const assets = new Set<string>([...(inb?.keys() ?? []), ...(bal?.keys() ?? [])]);
+      const assets = everIn(address);
       const crack = firstCrack.get(address) ?? null;
       // No Counterparty asset ever ⇒ 'foreign' (value, if any, is on another chain — Namecoin/Ordinals/BTC/…;
       // or a genuinely empty shell — indistinguishable from here). NOT a scam; a crack timeline is meaningless.
@@ -204,6 +213,22 @@ export async function classifyVaults(env: Env): Promise<Record<string, unknown>>
           cracked_at: null,
           cracker_address: null,
         };
+      const sold = atFirstSale.get(rowid);
+      if (assets.size > 1 && sold?.length === 1) {
+        const [{ asset, quantity, at }] = sold;
+        // Only its own card leaving empties it; clearing out an airdrop does not.
+        const left = [...outRows.filter((out) => out.asset === asset), ...sweepRows]
+          .filter((out) => out.address === address && out.block_time > at)
+          .sort((a, b) => a.block_time - b.block_time)[0];
+        return {
+          vault_kind: "single",
+          funded: 1,
+          contents_asset: asset,
+          contents_qty: quantity,
+          cracked_at: left?.block_time ?? null,
+          cracker_address: left?.destination ?? null,
+        };
+      }
       if (assets.size > 1)
         return {
           vault_kind: "multi",
@@ -227,7 +252,7 @@ export async function classifyVaults(env: Env): Promise<Record<string, unknown>>
     };
 
     const stmts = rows.map((r) => {
-      const c = classify(r.btc_address);
+      const c = classify(r);
       out[c.vault_kind] = (out[c.vault_kind] as number) + 1;
       if (c.cracked_at != null) out.cracked = (out.cracked as number) + 1;
       // The WHERE tail skips the write entirely when the classification is unchanged — this sweep
