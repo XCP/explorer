@@ -56,7 +56,9 @@ export interface CardMarketCollection {
 
 export interface CardMarketCard {
   asset: string;
+  /** Copies left: made, less any sent to a burn address. */
   copies: number | null;
+  made: number | null;
   sales: number;
   usd: number;
   typical_usd: number;

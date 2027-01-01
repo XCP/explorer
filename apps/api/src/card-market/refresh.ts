@@ -13,13 +13,14 @@ import { listDigirareFills, type DigirareFill } from "#api/integrations/digirare
 import {
   addressIds,
   bitcoinDailyUsd,
+  burnedCopies,
   collectionCards,
   singleAssetSales,
   stampCensus,
   stampMonths,
 } from "#api/queries/card-market";
 
-export const CARD_MARKET_CACHE_KEY = "card-market:v2";
+export const CARD_MARKET_CACHE_KEY = "card-market:v3";
 export const CARD_MARKET_SALES_CACHE_KEY = "card-market:sales:v1";
 const REFRESH_SECONDS = 12 * 3_600;
 /** A failed build waits this long before the next, so an outage cannot rerun it every tick. */
@@ -32,11 +33,18 @@ const STAMPS_FROM = Date.UTC(2023, 0, 1) / 1000;
 async function readInput(db: D1Database, fills: readonly DigirareFill[], now: number): Promise<CardMarketInput> {
   const cards = new Map<number, Card>();
   const rarePepes: Card[] = [];
+  const burned = new Map((await retryOverloadedRead(() => burnedCopies(db))).map((row) => [row.asset_id, row.burned]));
   for (const row of await retryOverloadedRead(() => collectionCards(db))) {
     // Some early cards were issued divisible and have lost a sliver of one copy since.
-    const card = { asset: row.asset, tags: row.tags.split(","), copies: row.supply && Math.round(row.supply) };
+    const left = row.supply && Math.round(row.supply - (burned.get(row.asset_id) ?? 0));
+    const card = {
+      asset: row.asset,
+      tags: row.tags.split(","),
+      copies: left,
+      made: row.supply && Math.round(row.supply),
+    };
     if (card.tags.includes("rare-pepe")) rarePepes.push(card);
-    if (!row.low_quality && (row.supply ?? 0) < MAX_COPIES) cards.set(row.asset_id, card);
+    if (!row.low_quality && (left ?? 0) < MAX_COPIES) cards.set(row.asset_id, card);
   }
   const bitcoin = await retryOverloadedRead(() => bitcoinDailyUsd(db));
   const sales: CardSale[] = [];
