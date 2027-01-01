@@ -57,6 +57,7 @@ const MIN_RESALES = 30;
 const MIN_SALES_FOR_CHANGE = 4;
 const LISTED_CARDS = 12;
 const LISTED_COLLECTIONS = 12;
+const MIN_SAME_CARDS = 5;
 const LONG_LIVED = ["SATOSHICARD", "FDCARD", "RAREPEPE", "NINJASUIT"];
 const PLOTTED_COLLECTIONS = ["rare-pepe", "spells-of-genesis", "fake-rare"];
 /** Collections from before 2018, in the order collectors rediscovered them. */
@@ -168,6 +169,7 @@ function recentCards(
           typical_usd: rounded(typical),
           last_usd: rounded(each(last)),
           last_at: last.at,
+          before_usd: earlier.length ? rounded(median(earlier.map(each))) : null,
           change_pct: comparable ? Math.round(100 * (typical / median(earlier.map(each)) - 1)) : null,
         },
       ];
@@ -323,11 +325,33 @@ function editionRows({ cards, sales }: CardMarketInput) {
   });
 }
 
+/** One of each card that sold in both years, at its typical price in each, so a year of cheap sales is not a fall. */
+function sameCards(
+  cards: CardMarketInput["cards"],
+  then: readonly CardSale[],
+  now: readonly CardSale[],
+  tags: readonly string[],
+): CardMarketReport["last_year"]["same_cards"] {
+  const before = groupBy(then.filter(whole), (sale) => sale.assetId);
+  const after = groupBy(now.filter(whole), (sale) => sale.assetId);
+  const both = [...after.keys()].filter((id) => before.has(id));
+  const cost = (sold: ReadonlyMap<number, CardSale[]>, ids: readonly number[]) =>
+    Math.round(ids.reduce((sum, id) => sum + median(sold.get(id)!.map(each)), 0));
+  return tags.flatMap((tag) => {
+    const ids = both.filter((id) => cards.get(id)!.tags.includes(tag));
+    if (ids.length < MIN_SAME_CARDS) return [];
+    return [{ tag, cards: ids.length, then_usd: cost(before, ids), now_usd: cost(after, ids) }];
+  });
+}
+
 export function cardMarketReport(input: CardMarketInput): CardMarketReport {
   const { cards, rarePepes, sales, stamps, now } = input;
   const current = sales.filter((sale) => sale.at > now - YEAR);
   const previous = sales.filter((sale) => sale.at > now - 2 * YEAR && sale.at <= now - YEAR);
   const sold = resales(sales);
+  const lastYear = yearOf(now) - 1;
+  const inYear = (year: number) => sales.filter((sale) => yearOf(sale.at) === year);
+  const collections = collectionRows(input);
   const ids = new Map([...cards].map(([id, card]) => [card.asset, id]));
   const recentMonth = new Date((now - YEAR) * 1000).toISOString().slice(0, 7);
   return {
@@ -339,11 +363,21 @@ export function cardMarketReport(input: CardMarketInput): CardMarketReport {
       buyers: buyersOf(sales),
     },
     recent: { current: period(current), previous: period(previous), cards: recentCards(cards, current, previous) },
+    last_year: {
+      year: lastYear,
+      cards: recentCards(cards, inYear(lastYear), inYear(lastYear - 1)),
+      same_cards: sameCards(
+        cards,
+        inYear(SPREAD_YEAR),
+        inYear(lastYear),
+        collections.map(({ tag }) => tag),
+      ),
+    },
     years: yearRows(input, sold),
     months: monthRows(input),
     quarters: quarterRows(input, sold),
     collection_from_year: COLLECTION_FROM_YEAR,
-    collections: collectionRows(input),
+    collections,
     spread: spreadRows(input, current),
     editions: editionRows(input),
     rare_pepe_editions: RARE_PEPE_BANDS.map(([from, to]) => ({
