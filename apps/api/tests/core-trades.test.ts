@@ -549,7 +549,8 @@ test("the periodic DEX reconcile corrects stored quantities once and keeps their
   seedNativePairs(db);
   db.prepare(coreDexTradesSql()).run(0, 981069);
   db.exec(`UPDATE trades SET quantity=quantity*1e8,usd_value=375.5;
-    INSERT INTO core_state(key,value) VALUES('trades_cur_dex','981069'),('trades_dex_reconcile_block','750000');`);
+    INSERT INTO core_state(key,value) VALUES('trades_cur_dex','981069'),
+      ('trades_dex_reconcile_block','750000'),('trades_dex_reconcile_run_block','981000');`);
   const env = { CORE_DB: d1(db) } as unknown as Env;
 
   assert.equal((await buildTrades(env)).writes.dex_reconcile, 2);
@@ -563,8 +564,24 @@ test("the periodic DEX reconcile corrects stored quantities once and keeps their
   );
 
   db.exec(`UPDATE core_state SET value='750000' WHERE key='trades_dex_reconcile_block';
-    UPDATE core_state SET value='0' WHERE key='trades_dex_reconcile_run_block'`);
+    UPDATE core_state SET value='981000' WHERE key='trades_dex_reconcile_run_block'`);
   assert.equal((await buildTrades(env)).writes.dex_reconcile, 0);
+  db.close();
+});
+
+test("the periodic DEX reconcile starts over once it has reached the tip", async () => {
+  const db = coreDatabase();
+  db.exec(`INSERT INTO blocks(block_index,block_hash,block_time) VALUES(300000,randomblob(32),1)`);
+  const env = { CORE_DB: d1(db) } as unknown as Env;
+  const reached: number[] = [];
+  for (const tip of [300_000, 300_006, 300_012, 300_018]) {
+    db.exec(`INSERT OR IGNORE INTO blocks(block_index,block_hash,block_time) VALUES(${tip},randomblob(32),1)`);
+    await buildTrades(env);
+    reached.push(
+      Number(db.prepare(`SELECT value FROM core_state WHERE key='trades_dex_reconcile_block'`).get()?.value),
+    );
+  }
+  assert.deepEqual(reached, [250_000, 300_006, 250_000, 300_018]);
   db.close();
 });
 
