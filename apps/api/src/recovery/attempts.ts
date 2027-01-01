@@ -7,9 +7,13 @@ import {
   type ElectrsOutspend,
   type ElectrsTransactionStatus,
 } from "#api/integrations/electrs";
+import { isSignedByOwner } from "#api/recovery/owner-signature";
+import { parseRecoveryTransaction } from "#api/recovery/raw-transaction";
 
 interface AttemptRow {
   txid: string;
+  address: string;
+  owner_authorized: number;
   reported_at: number;
 }
 
@@ -17,6 +21,7 @@ interface AttemptInputRow {
   recovery_txid: string;
   input_txid: string;
   input_vout: number;
+  script_pubkey_hex: string | null;
 }
 
 export interface AttemptProviders {
@@ -52,6 +57,21 @@ export const RECOVERY_ABANDON_AFTER_SECONDS = 14 * 86_400;
 /** The reason recorded when {@link RECOVERY_ABANDON_AFTER_SECONDS} elapses with no transaction on the network. */
 export const RECOVERY_ABANDONED_REASON = "abandoned-never-broadcast";
 
+/** The reason recorded when a stored transaction does not carry the owner's signatures. */
+export const RECOVERY_UNAUTHORIZED_REASON = "not-signed-by-owner";
+
+/** A transaction nobody authorized and the network has not seen consumed nothing, so its inputs go back. */
+const UNAUTHORIZED_EVIDENCE: AttemptEvidence = {
+  status: "failed",
+  replacementTxid: null,
+  blockHeight: null,
+  blockHash: null,
+  blockTime: null,
+  confirmations: 0,
+  reason: RECOVERY_UNAUTHORIZED_REASON,
+  releasesInputs: true,
+};
+
 /**
  * Attempts stay in a partial work queue until they are confirmed deeply enough and their consumed
  * outputs have been settled in the same atomic batch. The prior query derived that last condition by
@@ -64,7 +84,7 @@ export const RECOVERY_ABANDONED_REASON = "abandoned-never-broadcast";
  * flag said.
  */
 export const RECOVERY_ATTEMPT_QUEUE_SQL = `
-  SELECT a.txid,a.reported_at FROM recovery_attempts a INDEXED BY recovery_attempts_work_queue
+  SELECT a.txid,a.address,a.reported_at,a.owner_authorized FROM recovery_attempts a INDEXED BY recovery_attempts_work_queue
    WHERE a.settlement_pending=1
    ORDER BY a.chain_checked_at,a.reported_at,a.txid LIMIT ?`;
 
@@ -77,9 +97,9 @@ export interface AttemptEvidence {
   confirmations: number;
   reason: string;
   /**
-   * Whether this outcome hands the attempt's inputs back to their owner. True only for abandonment,
-   * which is the one outcome that proves nothing consumed them; every other terminal status means some
-   * transaction did.
+   * Whether this outcome hands the attempt's inputs back to their owner. True only for abandonment and for
+   * a transaction the owner never signed, the outcomes where the attempt consumed nothing; every other
+   * terminal status means some transaction did.
    */
   releasesInputs: boolean;
 }
@@ -155,6 +175,24 @@ export function classifyAttemptEvidence(
   };
 }
 
+/**
+ * Whether an attempt recorded without a signature check carries the owner's signatures. Null when the stored
+ * transaction or a script is missing, which settles nothing: the attempt then waits like any other.
+ */
+async function storedOwnerSignature(
+  env: Env,
+  attempt: AttemptRow,
+  inputs: readonly AttemptInputRow[],
+): Promise<boolean | null> {
+  const object = await env.RECOVERY_TRANSACTIONS.get(`recoveries/${attempt.txid}.hex`);
+  if (!object) return null;
+  const transaction = parseRecoveryTransaction(await object.text());
+  const scripts = new Map(inputs.map((row) => [`${row.input_txid}:${row.input_vout}`, row.script_pubkey_hex]));
+  const spent = transaction.inputs.map((input) => scripts.get(`${input.txid}:${input.vout}`) ?? null);
+  if (transaction.txid !== attempt.txid || !spent.every((script) => script !== null)) return null;
+  return isSignedByOwner(transaction, spent, attempt.address);
+}
+
 export async function reconcileRecoveryAttempts(
   env: Env,
   limit: number,
@@ -165,8 +203,9 @@ export async function reconcileRecoveryAttempts(
 
   const placeholders = attempts.results.map(() => "?").join(",");
   const inputs = await env.RECOVERY_DB.prepare(
-    `SELECT recovery_txid,input_txid,input_vout FROM recovery_attempt_inputs
-      WHERE recovery_txid IN (${placeholders}) ORDER BY recovery_txid,input_txid,input_vout`,
+    `SELECT i.recovery_txid,i.input_txid,i.input_vout,o.script_pubkey_hex FROM recovery_attempt_inputs i
+       LEFT JOIN recovery_outputs o ON o.txid=i.input_txid AND o.vout=i.input_vout
+      WHERE i.recovery_txid IN (${placeholders}) ORDER BY i.recovery_txid,i.input_txid,i.input_vout`,
   )
     .bind(...attempts.results.map((row) => row.txid))
     .all<AttemptInputRow>();
@@ -178,8 +217,11 @@ export async function reconcileRecoveryAttempts(
     const transaction = await providers.transactionStatus(env.ELECTRS_API_BASE, attempt.txid);
     if (transaction) {
       const evidence = classifyAttemptEvidence(attempt.txid, transaction, [], tipHeight, unbroadcastFor);
-      return recoveryAttemptStatements(env.RECOVERY_DB, attempt.txid, evidence, now, attemptInputs);
+      return recoveryAttemptStatements(env.RECOVERY_DB, attempt.txid, evidence, now, attemptInputs, true);
     }
+    const authorized = attempt.owner_authorized === 1 || (await storedOwnerSignature(env, attempt, attemptInputs));
+    if (authorized === false)
+      return recoveryAttemptStatements(env.RECOVERY_DB, attempt.txid, UNAUTHORIZED_EVIDENCE, now, attemptInputs, false);
     const parentTxids = [...new Set(attemptInputs.map((row) => row.input_txid))];
     const parentOutspends = [] as ElectrsOutspend[][];
     for (const txid of parentTxids) {
@@ -197,7 +239,7 @@ export async function reconcileRecoveryAttempts(
       tipHeight,
       unbroadcastFor,
     );
-    return recoveryAttemptStatements(env.RECOVERY_DB, attempt.txid, evidence, now, attemptInputs);
+    return recoveryAttemptStatements(env.RECOVERY_DB, attempt.txid, evidence, now, attemptInputs, authorized === true);
   };
   const settled: PromiseSettledResult<D1PreparedStatement[]>[] = [];
   for (let index = 0; index < attempts.results.length; index += PROVIDER_CONCURRENCY) {
@@ -248,9 +290,10 @@ export function recoveryAttemptStatements(
   evidence: AttemptEvidence,
   now: number,
   inputs: readonly { input_txid: string; input_vout: number }[],
+  ownerAuthorized = false,
 ): D1PreparedStatement[] {
   const spentBy = settledSpendTxid(txid, evidence);
-  const statements = [recoveryAttemptUpdate(db, txid, evidence, now, spentBy !== null)];
+  const statements = [recoveryAttemptUpdate(db, txid, evidence, now, spentBy !== null, ownerAuthorized)];
   if (!spentBy) return statements;
   const marker = db.prepare(RECOVERY_MARK_SPENT_SQL);
   for (const input of inputs) {
@@ -274,11 +317,19 @@ export function recoveryAttemptStatements(
  * database. If the owner ever does broadcast that signed transaction, the verification sweep still
  * settles its outputs from the chain — reader-triggered on the page they load, monthly otherwise.
  */
-function recoveryAttemptUpdate(db: D1Database, txid: string, evidence: AttemptEvidence, now: number, settled: boolean) {
+function recoveryAttemptUpdate(
+  db: D1Database,
+  txid: string,
+  evidence: AttemptEvidence,
+  now: number,
+  settled: boolean,
+  ownerAuthorized: boolean,
+) {
   return db
     .prepare(
       `UPDATE recovery_attempts SET status=?,replacement_txid=?,block_height=?,block_hash=?,block_time=?,
-        confirmations=?,settlement_pending=?,inputs_released=?,status_reason=?,chain_checked_at=?,updated_at=?
+        confirmations=?,settlement_pending=?,inputs_released=?,status_reason=?,chain_checked_at=?,updated_at=?,
+        owner_authorized=MAX(owner_authorized,?)
        WHERE txid=?`,
     )
     .bind(
@@ -293,6 +344,7 @@ function recoveryAttemptUpdate(db: D1Database, txid: string, evidence: AttemptEv
       evidence.reason,
       now,
       now,
+      ownerAuthorized ? 1 : 0,
       txid,
     );
 }

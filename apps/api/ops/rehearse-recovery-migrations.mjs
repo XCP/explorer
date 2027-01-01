@@ -69,6 +69,8 @@ function assertFinalSchema(database) {
          WHERE type='table' AND name='recovery_fee_addresses') fee_address_table,
        (SELECT COUNT(*) FROM pragma_table_info('recovery_attempts')
          WHERE name IN ('fee_address_id','fee_vout')) attempt_fee_columns,
+       (SELECT COUNT(*) FROM pragma_table_info('recovery_attempts')
+         WHERE name='owner_authorized') owner_authorized_column,
        (SELECT COUNT(*) FROM sqlite_master
          WHERE type='index'
            AND name IN ('idx_recovery_outputs_recoverable_stats','idx_recovery_outputs_spent_stats')) stats_indexes`,
@@ -82,6 +84,7 @@ function assertFinalSchema(database) {
     settlement_queue_index: 1,
     fee_address_table: 1,
     attempt_fee_columns: 2,
+    owner_authorized_column: 1,
     stats_indexes: 2,
   });
 }

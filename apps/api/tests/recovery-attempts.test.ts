@@ -338,7 +338,7 @@ test("only a deeply confirmed attempt names a settled spending transaction", () 
 test("reconciliation stops re-reading an attempt only once its spends are settled", () => {
   const db = new DatabaseSync(":memory:");
   db.exec(`
-    CREATE TABLE recovery_attempts(txid TEXT PRIMARY KEY,status TEXT NOT NULL,confirmations INTEGER NOT NULL,
+    CREATE TABLE recovery_attempts(txid TEXT PRIMARY KEY,address TEXT,owner_authorized INTEGER,status TEXT NOT NULL,confirmations INTEGER NOT NULL,
       settlement_pending INTEGER NOT NULL,inputs_released INTEGER NOT NULL DEFAULT 0,
       chain_checked_at INTEGER,reported_at INTEGER NOT NULL) WITHOUT ROWID;
     CREATE INDEX recovery_attempts_work_queue ON recovery_attempts(chain_checked_at,reported_at,txid)
@@ -347,7 +347,7 @@ test("reconciliation stops re-reading an attempt only once its spends are settle
       PRIMARY KEY(recovery_txid,input_txid,input_vout)) WITHOUT ROWID;
     CREATE TABLE recovery_outputs(txid TEXT NOT NULL,vout INTEGER NOT NULL,classification TEXT NOT NULL,
       PRIMARY KEY(txid,vout)) WITHOUT ROWID;
-    INSERT INTO recovery_attempts VALUES
+    INSERT INTO recovery_attempts(txid,status,confirmations,settlement_pending,inputs_released,chain_checked_at,reported_at) VALUES
       ('settled','confirmed',400,0,0,1,1),
       ('shallow','confirmed',2,1,0,2,2),
       ('stale','confirmed',400,1,0,3,3),
@@ -361,7 +361,8 @@ test("reconciliation stops re-reading an attempt only once its spends are settle
 
   assert.equal(queued.includes("settled"), false, "a deep confirmation with no recoverable inputs left is done");
   assert.deepEqual(queued, ["shallow", "stale", "waiting"]);
-  db.exec(`INSERT INTO recovery_attempts VALUES ('abandoned','failed',0,0,1,5,5)`);
+  db.exec(`INSERT INTO recovery_attempts(txid,status,confirmations,settlement_pending,inputs_released,chain_checked_at,reported_at)
+    VALUES ('abandoned','failed',0,0,1,5,5)`);
   assert.equal(
     (db.prepare(RECOVERY_ATTEMPT_QUEUE_SQL).all(10) as { txid: string }[]).some((row) => row.txid === "abandoned"),
     false,
@@ -377,7 +378,7 @@ test("reconciliation stops re-reading an attempt only once its spends are settle
 test("attempt reconciliation seeks only the partial work queue", () => {
   const db = new DatabaseSync(":memory:");
   db.exec(`
-    CREATE TABLE recovery_attempts(txid TEXT PRIMARY KEY,status TEXT NOT NULL,confirmations INTEGER NOT NULL,
+    CREATE TABLE recovery_attempts(txid TEXT PRIMARY KEY,address TEXT,owner_authorized INTEGER,status TEXT NOT NULL,confirmations INTEGER NOT NULL,
       settlement_pending INTEGER NOT NULL,inputs_released INTEGER NOT NULL DEFAULT 0,
       chain_checked_at INTEGER,reported_at INTEGER NOT NULL) WITHOUT ROWID;
     CREATE INDEX recovery_attempts_work_queue ON recovery_attempts(chain_checked_at,reported_at,txid)
