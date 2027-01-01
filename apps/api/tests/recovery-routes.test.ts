@@ -5,6 +5,7 @@ import type { Env } from "#api/env";
 import { recoveryAdmin } from "#api/recovery/admin";
 import { deriveRecoveryFeeAddress } from "#api/recovery/fee-address";
 import { RECOVERY_MAX_OUTPUTS_PER_PAGE, recoveryRead } from "#api/recovery/read";
+import { bareMultisigScript, ownerAddress, signedRecovery } from "#tests/recovery-signing";
 
 type Row = Record<string, unknown>;
 
@@ -145,6 +146,7 @@ class FakeRecoveryDb {
           recovery_address: row.recovery_address,
           classification: row.classification,
           value_sats: row.value_sats,
+          script_pubkey_hex: row.script_pubkey_hex,
           spent_by_txid: null,
           protected_stamp: this.protectedTxids.has(String(row.txid)) ? 1 : 0,
           pending_txid: null,
@@ -280,16 +282,9 @@ function recoverableOutput(txid: string, vout: number, valueSats: number): Row {
   };
 }
 
-/** A legacy transaction spending one outpoint, byte-symmetric txids so serialization order is moot. */
+/** The owner's spend of one outpoint, signed the way the wallet signs it. */
 function rawRecovery(inputTxid: string, outputs: Array<{ valueSats: number; scriptHex: string }>): string {
-  const uint64 = (value: number) => BigInt(value).toString(16).padStart(16, "0").match(/../g)!.reverse().join("");
-  const serialized = outputs
-    .map(
-      (output) =>
-        `${uint64(output.valueSats)}${(output.scriptHex.length / 2).toString(16).padStart(2, "0")}${output.scriptHex}`,
-    )
-    .join("");
-  return `0100000001${inputTxid}0000000000ffffffff${outputs.length.toString(16).padStart(2, "0")}${serialized}00000000`;
+  return signedRecovery([{ txid: inputTxid, vout: 0 }], outputs);
 }
 
 function report(raw: string, fees: { network: number; service: number; output: number }): RequestInit {
@@ -521,15 +516,21 @@ test("a reported recovery must pay its service fee to an issued fee address", as
   const db = new FakeRecoveryDb();
   db.readReady = true;
   const inputTxid = "ab".repeat(32);
-  db.outputs = [recoverableOutput(inputTxid, 0, 100_000)];
+  db.outputs = [
+    {
+      ...recoverableOutput(inputTxid, 0, 100_000),
+      recovery_address: ownerAddress,
+      script_pubkey_hex: bareMultisigScript,
+    },
+  ];
   const bindings = env(db, new Map([[`transactions/${inputTxid}.hex`, "raw"]]), {
     xpub: ACCOUNT_XPUB,
     addresses: EATER,
   });
-  assert.equal((await app.request(`/addresses/${EATER}/recovery`, undefined, bindings)).status, 200);
+  assert.equal((await app.request(`/addresses/${ownerAddress}/recovery`, undefined, bindings)).status, 200);
   const feeScript = db.feeAddresses[0]!.script_pubkey_hex!;
   const post = (raw: string, fees: { network: number; service: number; output: number }) =>
-    app.request(`/addresses/${EATER}/recoveries`, report(raw, fees), bindings);
+    app.request(`/addresses/${ownerAddress}/recoveries`, report(raw, fees), bindings);
 
   // The fee output is found by script, its value checked, and its position recorded on the attempt.
   let response = await post(
@@ -540,7 +541,7 @@ test("a reported recovery must pay its service fee to an issued fee address", as
     { network: 1_000, service: 9_000, output: 90_000 },
   );
   assert.equal(response.status, 201, JSON.stringify(await response.clone().json()));
-  assert.deepEqual(db.attempts.at(-1)!.slice(1, 7), [EATER, 1_000, 9_000, 90_000, 1, 1]);
+  assert.deepEqual(db.attempts.at(-1)!.slice(1, 7), [ownerAddress, 1_000, 9_000, 90_000, 1, 1]);
 
   // A claimed fee that the transaction pays somewhere else is not a fee.
   response = await post(

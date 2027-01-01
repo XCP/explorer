@@ -5,11 +5,24 @@ export interface RecoveryTransactionOutput {
   scriptPubkeyHex: string;
 }
 
+/** The serialized pieces a legacy signature commits to, and the scripts that carry the signatures. */
+export interface RecoverySigningFields {
+  version: Uint8Array;
+  outpoints: Uint8Array[];
+  scriptSigs: Uint8Array[];
+  sequences: Uint8Array[];
+  /** The output count and every output, as serialized. */
+  outputs: Uint8Array;
+  locktime: Uint8Array;
+  hasWitness: boolean;
+}
+
 export interface ParsedRecoveryTransaction {
   txid: string;
   firstInputTxid: string;
   inputs: { txid: string; vout: number }[];
   outputs: RecoveryTransactionOutput[];
+  signing: RecoverySigningFields;
   output(index: number): RecoveryTransactionOutput | null;
 }
 
@@ -111,12 +124,17 @@ export function parseRecoveryTransaction(rawTransactionHex: string): ParsedRecov
   if (inputCount > reader.remaining / 41) throw new Error("invalid Bitcoin transaction input count");
 
   const inputs: { txid: string; vout: number }[] = [];
+  const outpoints: Uint8Array[] = [];
+  const scriptSigs: Uint8Array[] = [];
+  const sequences: Uint8Array[] = [];
   for (let index = 0; index < inputCount; index++) {
+    const inputOffset = reader.offset;
     const txid = encodeHex(reverse(reader.read(32)));
     const vout = reader.uint32();
+    outpoints.push(bytes.subarray(inputOffset, reader.offset));
     const scriptLength = reader.compactSize();
-    reader.read(scriptLength);
-    reader.read(4); // sequence
+    scriptSigs.push(reader.read(scriptLength));
+    sequences.push(reader.read(4));
     inputs.push({ txid, vout });
   }
   const inputEnd = reader.offset;
@@ -158,6 +176,15 @@ export function parseRecoveryTransaction(rawTransactionHex: string): ParsedRecov
     firstInputTxid: inputs[0]!.txid,
     inputs,
     outputs,
+    signing: {
+      version,
+      outpoints,
+      scriptSigs,
+      sequences,
+      outputs: bytes.subarray(outputStart, outputEnd),
+      locktime,
+      hasWitness,
+    },
     output(index) {
       return Number.isSafeInteger(index) && index >= 0 ? (outputs[index] ?? null) : null;
     },

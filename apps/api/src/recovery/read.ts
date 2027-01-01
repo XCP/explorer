@@ -5,6 +5,7 @@ import type { Env } from "#api/env";
 import { boundedInteger } from "#api/http/numbers";
 import { BodyTooLargeError, readBoundedText } from "#api/http/body";
 import { allocateRecoveryFeeAddress, legacyFeeScriptsHex, RecoveryFeeKeyError } from "#api/recovery/fee-address";
+import { isSignedByOwner } from "#api/recovery/owner-signature";
 import { parseRecoveryTransaction, type RecoveryTransactionOutput } from "#api/recovery/raw-transaction";
 import { requestAddressReverification } from "#api/recovery/verify";
 import type { Context } from "hono";
@@ -356,13 +357,13 @@ recoveryRead.post("/addresses/:address/recoveries", async (c) => {
     return c.json({ error: "recovery contains duplicate inputs" }, 400);
 
   const lookupStatement = c.env.RECOVERY_DB.prepare(
-    `SELECT recovery_address,classification,value_sats,
+    `SELECT recovery_address,classification,value_sats,script_pubkey_hex,
             spent_by_txid,
             EXISTS(SELECT 1 FROM recovery_protected_transactions p
                     WHERE p.txid=recovery_outputs.txid AND p.protection_kind='stamp') protected_stamp,
             (SELECT a.txid FROM recovery_attempt_inputs i JOIN recovery_attempts a ON a.txid=i.recovery_txid
               WHERE i.input_txid=recovery_outputs.txid AND i.input_vout=recovery_outputs.vout
-                AND a.status='pending' LIMIT 1) pending_txid
+                AND a.status='pending' AND a.owner_authorized=1 LIMIT 1) pending_txid
        FROM recovery_outputs WHERE txid=? AND vout=?`,
   );
   const lookupBatches = await Promise.all(
@@ -413,13 +414,25 @@ recoveryRead.post("/addresses/:address/recoveries", async (c) => {
   if (!feeOutput && body.service_fee_sats! > 0)
     return c.json({ error: "reported service fee does not pay a recovery fee address" }, 400);
 
+  // A report withholds its inputs, so it must be the owner's: signed by their key, or already spent on chain.
+  const spends = lookups.map((result) => result.results[0] as { script_pubkey_hex: string; spent_by_txid?: string });
+  if (
+    !spends.some((spend) => spend.spent_by_txid === transaction.txid) &&
+    !isSignedByOwner(
+      transaction,
+      spends.map((spend) => spend.script_pubkey_hex),
+      address,
+    )
+  )
+    return c.json({ error: "recovery is not signed by this address" }, 400);
+
   const now = Math.floor(Date.now() / 1000);
   const attempt = c.env.RECOVERY_DB.prepare(
     `INSERT INTO recovery_attempts
        (txid,address,status,replacement_txid,network_fee_sats,service_fee_sats,output_value_sats,fee_address_id,fee_vout,
-        block_height,reported_at,updated_at,confirmations,block_hash,block_time,chain_checked_at,status_reason)
-     VALUES (?,?,'pending',NULL,?,?,?,?,?,NULL,?,?,0,NULL,NULL,NULL,'awaiting-chain-evidence')
-     ON CONFLICT(txid) DO UPDATE SET updated_at=excluded.updated_at`,
+        block_height,reported_at,updated_at,confirmations,block_hash,block_time,chain_checked_at,status_reason,owner_authorized)
+     VALUES (?,?,'pending',NULL,?,?,?,?,?,NULL,?,?,0,NULL,NULL,NULL,'awaiting-chain-evidence',1)
+     ON CONFLICT(txid) DO UPDATE SET updated_at=excluded.updated_at,owner_authorized=1`,
   ).bind(
     transaction.txid,
     address,

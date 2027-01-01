@@ -9,6 +9,10 @@
       "node": "./.test-dist/src/*.js",
       "default": "./src/*.ts"
     },
+    "#tests/*": {
+      "types": "./tests/*.ts",
+      "node": "./.test-dist/tests/*.js"
+    },
     "#ops/*": {
       "types": "./ops/*.mjs",
       "node": "./.test-dist/ops/*.mjs",
