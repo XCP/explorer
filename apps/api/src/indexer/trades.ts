@@ -12,9 +12,10 @@ const ETH_TOKENS = [
 const USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
 const BLOCK_WINDOW = 250_000;
 const EMBLEM_WINDOW = 5_000;
-// A vault can fan out to thousands of historical sales. Keep each reconciliation
-// invocation bounded by vault count so D1 can finish the projection atomically.
-const EMBLEM_DIRTY_BATCH = 1;
+// Most vaults sold a handful of times and a few sold tens of thousands. Each pass takes as many as fit in
+// this many sales, and always at least one, so D1 can finish the projection atomically.
+const EMBLEM_DIRTY_VAULTS = 25;
+const EMBLEM_DIRTY_SALES = 1_000;
 const DEX_RECONCILE_INTERVAL_BLOCKS = 6;
 const SWAPBOT_PROJECTION_VERSION = 1;
 
@@ -320,28 +321,30 @@ export async function reconcileDirtyEmblemTrades(db: D1Database): Promise<{
   cleared: number;
   remaining: number;
 }> {
-  const pending = await db.prepare(`SELECT 1 pending FROM emblem_trade_dirty LIMIT 1`).first();
-  if (!pending) return { written: 0, cleared: 0, remaining: 0 };
-  const dirtyFilter = `AND sale.contract_id=(
-      SELECT contract_id FROM emblem_trade_dirty ORDER BY contract_id,token_id LIMIT ?
-    ) AND sale.token_id=(
-      SELECT token_id FROM emblem_trade_dirty ORDER BY contract_id,token_id LIMIT ?
-    )`;
-  const results = await db.batch([
-    db.prepare(emblemTradesSql(dirtyFilter)).bind(EMBLEM_DIRTY_BATCH, EMBLEM_DIRTY_BATCH),
-    db
-      .prepare(
-        `DELETE FROM emblem_trade_dirty WHERE (contract_id,token_id) IN (
-         SELECT contract_id,token_id FROM emblem_trade_dirty
-         ORDER BY contract_id,token_id LIMIT ?
-       )`,
-      )
-      .bind(EMBLEM_DIRTY_BATCH),
-  ]);
+  const { results: queued } = await db
+    .prepare(
+      `SELECT dirty.contract_id,dirty.token_id,(SELECT COUNT(*) FROM emblem_sales sale
+         WHERE sale.contract_id=dirty.contract_id AND sale.token_id=dirty.token_id) sales
+       FROM (SELECT contract_id,token_id FROM emblem_trade_dirty ORDER BY contract_id,token_id LIMIT ?) dirty`,
+    )
+    .bind(EMBLEM_DIRTY_VAULTS)
+    .all<{ contract_id: number; token_id: string; sales: number }>();
+  if (!queued.length) return { written: 0, cleared: 0, remaining: 0 };
+  let sales = 0;
+  const vaults = queued.filter((vault, index) => (sales += vault.sales) <= EMBLEM_DIRTY_SALES || index === 0);
+  const rebuild = emblemTradesSql(`AND sale.contract_id=? AND sale.token_id=?`);
+  const results = await db.batch(
+    vaults.flatMap(({ contract_id, token_id }) => [
+      db.prepare(rebuild).bind(contract_id, token_id),
+      db.prepare(`DELETE FROM emblem_trade_dirty WHERE contract_id=? AND token_id=?`).bind(contract_id, token_id),
+    ]),
+  );
+  const rows = (offset: number) =>
+    results.reduce((sum, result, index) => sum + (index % 2 === offset ? (result.meta.rows_written ?? 0) : 0), 0);
   const remaining = await getCoreStateInt(db, "emblem_trade_dirty_remaining");
   return {
-    written: results[0].meta.rows_written ?? 0,
-    cleared: results[1].meta.rows_written ?? 0,
+    written: rows(0),
+    cleared: rows(1),
     remaining,
   };
 }

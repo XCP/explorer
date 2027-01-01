@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { reconcileDirtyEmblemTrades } from "#api/indexer/trades";
 
 const CORE_DDL = readdirSync("migrations-core")
   .filter((name) => name.endsWith(".sql"))
@@ -119,3 +120,47 @@ test("vault contents dirty triggers follow send, balance, and sweep upserts with
   database.prepare(`UPDATE sweeps SET block_time=200 WHERE tx_index=3`).run();
   assert.equal(contentsDirtyCount(database), 1);
 });
+
+test("the trade queue takes many small vaults at once and a heavy one alone", async () => {
+  const db = seededDatabase();
+  db.exec(`
+    INSERT INTO address_dictionary(address_id,address) VALUES
+      (1,'0xcontract'),(2,'eth'),(3,'vault'),(4,'buyer'),(5,'seller');
+    INSERT INTO asset_dictionary(asset_id,asset) VALUES(7,'CARD');
+    INSERT INTO ethereum_blocks(block_number,block_time) VALUES(100,1668770000);`);
+  const vault = db.prepare(`INSERT INTO emblem_vaults(contract_id,token_id,btc_address_id,contents_asset_id,
+    contents_qty,vault_kind) VALUES(1,?,3,7,1,'single')`);
+  const sale = db.prepare(`INSERT INTO emblem_sales(tx_hash,log_index,contract_id,token_id,price_raw,
+    token_address_id,buyer_id,seller_id,block_number) VALUES(?,?,1,?,'1000000000000000000',2,4,5,100)`);
+  const sell = (token: string, times: number) => {
+    vault.run(token);
+    for (let i = 0; i < times; i++) sale.run(`0x${token}`, i, token);
+  };
+  sell("a", 2);
+  sell("b", 3);
+  sell("c", 1_200);
+  sell("d", 1);
+  const recorded = () => (db.prepare(`SELECT COUNT(*) c FROM trades WHERE asset_id=7`).get() as { c: number }).c;
+  const core = {
+    prepare: (sql: string) => statement(db, sql),
+    batch: async (statements: { run: () => Promise<unknown> }[]) => Promise.all(statements.map((s) => s.run())),
+  } as unknown as D1Database;
+
+  assert.equal((await reconcileDirtyEmblemTrades(core)).remaining, 2);
+  assert.equal(recorded(), 5);
+  assert.equal((await reconcileDirtyEmblemTrades(core)).remaining, 1);
+  assert.equal(recorded(), 1_205);
+  assert.equal((await reconcileDirtyEmblemTrades(core)).remaining, 0);
+  assert.equal(recorded(), 1_206);
+  assert.deepEqual(await reconcileDirtyEmblemTrades(core), { written: 0, cleared: 0, remaining: 0 });
+  db.close();
+});
+
+function statement(db: DatabaseSync, sql: string, values: (string | number)[] = []) {
+  return {
+    bind: (...bound: (string | number)[]) => statement(db, sql, bound),
+    all: async () => ({ results: db.prepare(sql).all(...values) }),
+    first: async () => db.prepare(sql).get(...values) ?? null,
+    run: async () => ({ meta: { rows_written: Number(db.prepare(sql).run(...values).changes) } }),
+  };
+}
