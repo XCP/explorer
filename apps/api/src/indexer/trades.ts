@@ -362,7 +362,8 @@ export async function buildTrades(env: Env): Promise<TradesBuildProgress> {
   const lastDexReconcileRun = await getCoreStateInt(env.CORE_DB, "trades_dex_reconcile_run_block");
   if (tip > 0 && tip - lastDexReconcileRun >= DEX_RECONCILE_INTERVAL_BLOCKS) {
     let dexReconcileCursor = await getCoreStateInt(env.CORE_DB, "trades_dex_reconcile_block");
-    if (dexReconcileCursor >= tip) dexReconcileCursor = 0;
+    // The last run reached the tip of its own time, which blocks have since passed: start over.
+    if (dexReconcileCursor >= lastDexReconcileRun) dexReconcileCursor = 0;
     const high = Math.min(dexReconcileCursor + BLOCK_WINDOW, tip);
     const [result] = await env.CORE_DB.batch([
       env.CORE_DB.prepare(coreDexTradesSql()).bind(dexReconcileCursor, high),
