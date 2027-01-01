@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import type { Env } from "#api/env";
 import {
   SCARCE_TRADES_SQL,
+  buildTrades,
   DISPENSE_TRADE_LEGS_SQL,
   DISPENSE_TRADES_SQL,
   SWAPBOT_TRADE_LEGS_SQL,
@@ -11,6 +13,7 @@ import {
   coreDexTradesSql,
   emblemTradesSql,
 } from "#api/indexer/trades";
+import { FIRSTS_CATALOG } from "#api/queries/firsts";
 import { listTrades, tradeVenueStats, tradeVenueStatsSql } from "#api/queries/trades";
 
 class Statement {
@@ -26,10 +29,28 @@ class Statement {
   async all<T>() {
     return { results: this.db.prepare(this.sql).all(...this.values) as T[] };
   }
+  async first<T>() {
+    return (this.db.prepare(this.sql).get(...this.values) as T | undefined) ?? null;
+  }
+  async run() {
+    const { changes } = this.db.prepare(this.sql).run(...this.values);
+    return { success: true, meta: { changes, rows_written: changes } };
+  }
 }
 
 function d1(db: DatabaseSync): D1Database {
-  return { prepare: (sql: string) => new Statement(db, sql) } as unknown as D1Database;
+  return {
+    prepare: (sql: string) => new Statement(db, sql),
+    batch: (statements: Statement[]) => Promise.all(statements.map((statement) => statement.run())),
+  } as unknown as D1Database;
+}
+
+function coreDatabase(): DatabaseSync {
+  const db = new DatabaseSync(":memory:");
+  for (const name of readdirSync("migrations-core").sort()) {
+    if (name.endsWith(".sql")) db.exec(readFileSync(`migrations-core/${name}`, "utf8"));
+  }
+  return db;
 }
 
 test("Tokenly Swapbot matcher accepts documented mechanical returns and withholds ambiguous outputs", () => {
@@ -484,4 +505,109 @@ test("tradeVenueStats filters all four low-quality paths and seeks lowq sets via
     !plan.some((line) => line.includes("SCAN dictionary")),
     `expected PK lookup on asset_dictionary, not full scan, got:\n${plan.join("\n")}`,
   );
+});
+
+/** One XCP seller and one BTC seller, in both match orientations. Neither asset has an issuance. */
+function seedNativePairs(db: DatabaseSync): void {
+  const id = (asset: string) =>
+    Number(db.prepare(`SELECT asset_id FROM asset_dictionary WHERE asset=?`).get(asset)?.asset_id);
+  db.exec(`INSERT INTO blocks(block_index,block_hash,block_time) VALUES(981069,randomblob(32),1797861792);
+    INSERT INTO address_dictionary(address_id,address) VALUES(901,'maker'),(902,'taker');`);
+  const match =
+    db.prepare(`INSERT INTO order_matches(tx0_index,tx1_index,tx0_hash,tx1_hash,tx0_address_id,tx1_address_id,
+      forward_asset_id,forward_quantity,backward_asset_id,backward_quantity,block_index,block_time,status)
+    VALUES(?,?,?,?,901,902,?,?,?,?,981069,1797861792,'completed')`);
+  const hash = (byte: number) => new Uint8Array(32).fill(byte);
+  match.run(1, 2, hash(1), hash(2), id("BTC"), "834559", id("XCP"), "16299980469");
+  match.run(3, 4, hash(3), hash(4), id("XCP"), "16299980469", id("BTC"), "834559");
+}
+
+const nativeTrades = (db: DatabaseSync) =>
+  db
+    .prepare(
+      `SELECT asset.asset,trade.quantity,trade.currency,trade.total,trade.price FROM trades trade
+       JOIN asset_dictionary asset USING(asset_id) WHERE venue='dex' ORDER BY ref`,
+    )
+    .all()
+    .map((row) => ({ ...row }));
+
+const NATIVE_TRADES = [
+  { asset: "XCP", quantity: 162.99980469, currency: "BTC", total: 0.00834559, price: 0.00834559 / 162.99980469 },
+  { asset: "BTC", quantity: 0.00834559, currency: "XCP", total: 162.99980469, price: 162.99980469 / 0.00834559 },
+];
+
+test("XCP and BTC sold on the DEX are recorded in whole units", () => {
+  const db = coreDatabase();
+  seedNativePairs(db);
+  db.prepare(coreDexTradesSql()).run(0, 981069);
+  assert.deepEqual(nativeTrades(db), NATIVE_TRADES);
+  db.close();
+});
+
+test("the periodic DEX reconcile corrects stored quantities once and keeps their USD value", async () => {
+  const db = coreDatabase();
+  seedNativePairs(db);
+  db.prepare(coreDexTradesSql()).run(0, 981069);
+  db.exec(`UPDATE trades SET quantity=quantity*1e8,usd_value=375.5;
+    INSERT INTO core_state(key,value) VALUES('trades_cur_dex','981069'),('trades_dex_reconcile_block','750000');`);
+  const env = { CORE_DB: d1(db) } as unknown as Env;
+
+  assert.equal((await buildTrades(env)).writes.dex_reconcile, 2);
+  assert.deepEqual(nativeTrades(db), NATIVE_TRADES);
+  assert.deepEqual(
+    db
+      .prepare(`SELECT DISTINCT usd_value FROM trades`)
+      .all()
+      .map((row) => row.usd_value),
+    [375.5],
+  );
+
+  db.exec(`UPDATE core_state SET value='750000' WHERE key='trades_dex_reconcile_block';
+    UPDATE core_state SET value='0' WHERE key='trades_dex_reconcile_run_block'`);
+  assert.equal((await buildTrades(env)).writes.dex_reconcile, 0);
+  db.close();
+});
+
+test("exchanging BTC for XCP is not an asset-sale price milestone", async () => {
+  const db = coreDatabase();
+  db.exec(`INSERT INTO asset_dictionary(asset_id,asset) VALUES(901,'CARD');
+    INSERT INTO trades(venue,ref,asset_id,block_time,block_index,quantity,currency,total,tx_hash) VALUES
+      ('dex','native',(SELECT asset_id FROM asset_dictionary WHERE asset='BTC'),100,10,0.1,'XCP',500,randomblob(32)),
+      ('dex','card',901,200,20,1,'XCP',1500,randomblob(32))`);
+  const first = FIRSTS_CATALOG.find((entry) => entry.key === "sale_1000_xcp");
+  assert.equal(db.prepare(first!.sql).get()?.ref, "CARD");
+  db.close();
+});
+
+test("a currency filter reads only that currency, known or not", async () => {
+  const db = coreDatabase();
+  db.exec(`INSERT INTO trades(venue,ref,block_time,block_index,quantity,currency,total) VALUES
+    ('dispense','a',100,1,1,'BTC',1),('dex','b',200,2,1,'XCP',1),('dex','c',300,3,1,'RARECOIN',1),
+    ('otc','d',300,3,1,'RARECOIN',1),('dex','e',400,4,1,'RARECOIN',1)`);
+  const plans: string[] = [];
+  const database = {
+    prepare(sql: string) {
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`);
+      return {
+        bind(...values: string[]) {
+          plans.push(
+            plan
+              .all(...values)
+              .map((row) => row.detail)
+              .join("\n"),
+          );
+          return new Statement(db, sql).bind(...values);
+        },
+      };
+    },
+  } as unknown as D1Database;
+  const refs = async (filter: { venue?: string; currency: string }) =>
+    (await listTrades(database, { ...filter, limit: 10, offset: 0 })).map((row) => row.ref);
+
+  assert.deepEqual(await refs({ currency: "rarecoin" }), ["e", "c", "d"]);
+  assert.deepEqual(await refs({ currency: "nosuchcoin" }), []);
+  assert.deepEqual(await refs({ venue: "dex", currency: "BTC" }), []);
+  assert.match(plans[1], /SEARCH trade USING INDEX \w+ \(currency=\?\)/);
+  assert.match(plans[2], /SEARCH trade USING INDEX \w+ \(venue=\? AND currency=\?\)/);
+  db.close();
 });

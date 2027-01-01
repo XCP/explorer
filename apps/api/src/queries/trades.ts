@@ -84,7 +84,9 @@ export function listTrades(db: D1Database, f: TradeFilter): Promise<TradeRow[]> 
     binds.push(f.venue);
   }
   if (f.currency) {
-    where.push("trade.currency = ?");
+    // idx_trades_currency_time and idx_trades_venue_currency_time answer an unknown or rare currency by
+    // seek. Beside an asset filter the currency is a residual: the asset's own trades are the smaller set.
+    where.push(f.asset ? "+trade.currency = ?" : "trade.currency = ?");
     binds.push(f.currency.toUpperCase());
   }
   if (!f.includeLowQuality) where.push(`NOT ${QUALITY}`);

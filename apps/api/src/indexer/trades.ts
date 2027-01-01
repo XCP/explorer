@@ -18,6 +18,9 @@ const EMBLEM_DIRTY_BATCH = 1;
 const DEX_RECONCILE_INTERVAL_BLOCKS = 6;
 const SWAPBOT_PROJECTION_VERSION = 1;
 
+/** XCP and BTC are natively divisible and have no issuance to say so, so both sides of a match name them.
+ *  The periodic DEX reconcile replays every block window through this statement, so a change here also
+ *  corrects stored rows, writing only the ones that differ. */
 export function coreDexTradesSql(): string {
   const day = `date(match.block_time,'unixepoch')`;
   const forwardMoney = `(forward_asset.asset IN ('XCP','BTC') OR
@@ -32,7 +35,8 @@ export function coreDexTradesSql(): string {
       CASE WHEN ${forwardMoney} THEN match.backward_asset_id ELSE match.forward_asset_id END,
       match.block_time,match.block_index,
       CAST(CASE WHEN ${forwardMoney} THEN match.backward_quantity ELSE match.forward_quantity END AS REAL)
-        / CASE WHEN sold_asset.divisible=1 THEN 1e8 ELSE 1 END,
+        / CASE WHEN (CASE WHEN ${forwardMoney} THEN backward_asset.asset ELSE forward_asset.asset END) IN ('XCP','BTC')
+            OR sold_asset.divisible=1 THEN 1e8 ELSE 1 END,
       CASE WHEN ${forwardMoney} THEN forward_asset.asset ELSE backward_asset.asset END,
       CAST(CASE WHEN ${forwardMoney} THEN match.forward_quantity ELSE match.backward_quantity END AS REAL)
         / CASE WHEN (CASE WHEN ${forwardMoney} THEN forward_asset.asset ELSE backward_asset.asset END) IN ('XCP','BTC')
