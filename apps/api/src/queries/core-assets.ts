@@ -198,7 +198,7 @@ export function listCoreSubassets(
      )
      SELECT dictionary.asset,asset.asset_longname,asset.divisible,asset.locked,issuer.address issuer,
        asset.first_issuance_block_index
-     FROM page JOIN assets asset ON asset.asset_id=page.asset_id
+     FROM page CROSS JOIN assets asset ON asset.asset_id=page.asset_id
      JOIN asset_dictionary dictionary ON dictionary.asset_id=asset.asset_id
      LEFT JOIN address_dictionary issuer ON issuer.address_id=asset.issuer_id
      ORDER BY asset.first_issuance_block_index DESC,asset.asset_id DESC`,

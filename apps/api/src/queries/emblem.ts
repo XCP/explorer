@@ -24,8 +24,8 @@ export function emblemStats(db: D1Database): Promise<EmblemStatsRow | null> {
     .first<EmblemStatsRow>();
 }
 
-/** Assets currently locked inside Emblem vaults (held by a vault BTC address), by vault count. */
-export function emblemAssets(db: D1Database, p: Page): Promise<EmblemAssetRow[]> {
+/** Every asset currently locked inside Emblem vaults (held by a vault BTC address), by vault count. */
+export function emblemAssets(db: D1Database): Promise<EmblemAssetRow[]> {
   return q<EmblemAssetRow>(
     db,
     `SELECT asset.asset,COUNT(*) vaults FROM emblem_vaults vault
@@ -33,9 +33,7 @@ export function emblemAssets(db: D1Database, p: Page): Promise<EmblemAssetRow[]>
        ON balance.address_id=vault.btc_address_id
      JOIN asset_dictionary asset ON asset.asset_id=balance.asset_id
      WHERE CAST(balance.quantity AS INTEGER)>0 GROUP BY balance.asset_id
-     ORDER BY vaults DESC,asset.asset ASC LIMIT ? OFFSET ?`,
-    p.limit,
-    p.offset,
+     ORDER BY vaults DESC,asset.asset ASC`,
   );
 }
 

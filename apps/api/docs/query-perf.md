@@ -12,8 +12,8 @@ One-hour production Insights separated the finite repair backlog from public rea
 - Full asset-signal repair read 352,687 rows and wrote 7,944 rows. This is bounded catch-up work, not the main
   account cost.
 - Scoped tag aggregation read 3,942,332 rows across 124 runs. The common first-page shapes now use the global D1
-  response cache for six hours. Only limits 50, 100, and 1,000 at offset zero are persisted, keeping the keyspace
-  bounded to three entries per known tag.
+  response cache for six hours. Every page is cut from stored 1,000-member slices, keeping the keyspace bounded to
+  one entry per thousand members of a known tag.
 - Asset detail holder aggregation read 1,117,845 rows across 1,065 runs. Detail reads now consume the convergent
   `asset_signals` projection instead of re-scanning balances. Canonical event maintenance and the holder-only repair
   queue remain the owners of those fields.

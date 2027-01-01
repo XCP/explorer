@@ -84,10 +84,14 @@ const earliestAddressUseSql = (addressPredicate: string, activationBlock: number
 
 // Price milestones use completed Counterparty trades and normalized consideration per asset unit.
 // `total` is aggregate trade volume and must not be mistaken for the executed unit price.
+// BTC and XCP are the money in these trades, so exchanging one for the other is not an asset sale.
+// Each threshold owns a partial index (migration 0044) holding only the rows that qualify.
 const earliestTradePriceThresholdSql = (currency: "BTC" | "XCP", price: number) => `SELECT
   trade.block_index b,trade.block_time t,asset.asset ref,'asset' typ,LOWER(HEX(trade.tx_hash)) tx
-  FROM trades trade JOIN asset_dictionary asset ON asset.asset_id=trade.asset_id
+  FROM trades trade INDEXED BY idx_trades_first_${currency.toLowerCase()}_unit_${price}
+  JOIN asset_dictionary asset ON asset.asset_id=trade.asset_id
   WHERE trade.currency='${currency}' AND trade.price>=${price} AND trade.tx_hash IS NOT NULL
+    AND asset.asset NOT IN ('BTC','XCP')
   ORDER BY trade.block_index,trade.block_time,trade.ref LIMIT 1`;
 
 /** Earliest valid send touching a dynamic address cohort. Each cohort address performs one indexed seek,

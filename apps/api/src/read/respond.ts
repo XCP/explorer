@@ -228,6 +228,21 @@ export async function cached(
   response.headers.set("server-timing", `producer;dur=${Date.now() - started}`);
   return response;
 }
+/**
+ * Serve part of one cached report. When every page of a report costs the same query, its largest shape is
+ * the only one worth computing: callers choose what they are sent, never what the database does.
+ */
+export async function cachedPart<T>(
+  c: Ctx,
+  key: string,
+  opts: Parameters<typeof cached>[2],
+  producer: () => Promise<T>,
+  part: (report: T) => unknown,
+): Promise<Response> {
+  const response = await cached(c, key, opts, producer);
+  if (!response.ok) return response;
+  return new Response(JSON.stringify(part(await response.json<T>())), { headers: response.headers });
+}
 export const lim = (c: Ctx, def = 50, max = 100) =>
   boundedInteger(c.req.query("limit"), { defaultValue: def, min: 1, max });
 export const off = (c: Ctx) => boundedInteger(c.req.query("offset"), { defaultValue: 0, min: 0 });

@@ -4,9 +4,10 @@
  * (the same raw expr the asset-validation endpoint uses) and the raw→tier/percentile mapping, then defer
  * every SQL statement to queries/tags.ts. Parallel to read/assets.ts's /v2/featured + /v2/reputation/asset-*.
  */
-import type { TagStatsRow, TagDetail } from "@xcp/shared/tags";
+import type { Envelope } from "@xcp/shared/envelope";
+import type { TagStatsRow, TagDetail, TagMemberRow } from "@xcp/shared/tags";
 import { boundedInteger } from "#api/http/numbers";
-import { router, J, lim, cached } from "#api/read/respond";
+import { router, lim, cached } from "#api/read/respond";
 import { rawSqlExpr, CONVICTION_FACTORS, convictionScore } from "#api/reputation/score";
 import { listTagStats, getTagStats, listTagAssetMembers, tagExists, type TagStatsBase } from "#api/queries/tags";
 import {
@@ -17,6 +18,9 @@ import {
 } from "#api/queries/collections";
 
 export const tags = router();
+
+/** Members held by one cached slice of a tag; also the largest page a caller can ask for. */
+const MEMBER_SLICE = 1000;
 
 // The Conviction RAW expression (who holds it + scarcity, no market inputs) — the community-strength axis the
 // aggregate rolls up per collection. The query zeroes it for low_quality members (mirrors scoreConviction).
@@ -90,27 +94,44 @@ tags.get("/v2/tags/:tag", async (c) => {
   if (!(await tagExists(c.env.CORE_DB, tag))) return c.json({ error: "Tag not found" }, 404);
   // Cap 1000: collection pages fetch a whole membership in one page so client-side sorting and the
   // card view operate on the full set, not a 50-row window. Protocol-family tags still paginate.
-  const limit = lim(c, 50, 1000),
+  const limit = lim(c, 50, MEMBER_SLICE),
     offset = boundedInteger(c.req.query("offset"), { defaultValue: 0, min: 0, max: 50_000 });
-  const produce = async () => {
-    const [stats, rows] = await Promise.all([
-      getTagStats(c.env.CORE_DB, CONV_RAW, tag),
-      listTagAssetMembers(c.env.CORE_DB, tag, limit, offset),
-    ]);
-    if (!stats) throw new Error(`Tag disappeared while building its cache: ${tag}`);
-    const body: TagDetail = { ...enrich(stats), members: rows };
-    return { result: body, next_offset: rows.length === limit ? offset + limit : null };
-  };
-  // Persist only the common first-page shapes. Caching arbitrary offsets or limits would let a
-  // caller create an unbounded D1 cache keyspace. Tags are a small reviewed vocabulary, so these
-  // three shapes remain bounded while covering the collection UI and default API pagination.
-  if (offset === 0 && (limit === 50 || limit === 100 || limit === 1000)) {
-    return cached(
+  // Any page reruns the whole aggregate and ranks every member, so pages are cut from fixed slices cached
+  // in D1. Slices past the member count are never computed, which bounds the keys to the tag's size.
+  const slice = (index: number): Promise<Response> =>
+    cached(
       c,
-      `tags:detail:v1:${tag}:${limit}`,
+      index === 0 ? `tags:detail:v1:${tag}:${MEMBER_SLICE}` : `tags:members:v1:${tag}:${index}`,
       { ttl: 21_600, edge: 600, swr: 86_400, singleFlight: true },
-      produce,
+      async (): Promise<Envelope<TagDetail | TagMemberRow[]>> => {
+        const rows = await listTagAssetMembers(c.env.CORE_DB, tag, MEMBER_SLICE, index * MEMBER_SLICE);
+        const next_offset = rows.length === MEMBER_SLICE ? (index + 1) * MEMBER_SLICE : null;
+        if (index > 0) return { result: rows, next_offset };
+        const stats = await getTagStats(c.env.CORE_DB, CONV_RAW, tag);
+        if (!stats) throw new Error(`Tag disappeared while building its cache: ${tag}`);
+        return { result: { ...enrich(stats), members: rows }, next_offset };
+      },
     );
+  const head = await slice(0);
+  if (!head.ok) return head;
+  const { result: detail } = await head.json<Envelope<TagDetail>>();
+  const first = Math.floor(offset / MEMBER_SLICE);
+  const last = Math.min(Math.floor((offset + limit - 1) / MEMBER_SLICE), Math.ceil(detail.n_assets / MEMBER_SLICE) - 1);
+  const members: TagMemberRow[] = [];
+  for (let index = first; index <= last; index++) {
+    if (index === 0) {
+      members.push(...detail.members);
+      continue;
+    }
+    const response = await slice(index);
+    if (!response.ok) return response;
+    members.push(...(await response.json<Envelope<TagMemberRow[]>>()).result);
   }
-  return J(c, await produce(), 300);
+  const start = offset - first * MEMBER_SLICE;
+  const rows = members.slice(start, start + limit);
+  const body: Envelope<TagDetail> = {
+    result: { ...detail, members: rows },
+    next_offset: rows.length === limit ? offset + limit : null,
+  };
+  return new Response(JSON.stringify(body), { headers: head.headers });
 });
