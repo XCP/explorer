@@ -69,7 +69,7 @@ export function listIssuances(db: D1Database, address: string, p: Page): Promise
      )
      SELECT LOWER(HEX(i.tx_hash)) tx_hash,i.block_index,i.block_time,a.asset,i.asset_longname,
        i.quantity_normalized,i.transfer,issuer.address issuer,i.description,i.asset_events,i.status
-     FROM page JOIN issuances i ON i.event_index=page.event_index
+     FROM page CROSS JOIN issuances i ON i.event_index=page.event_index
      LEFT JOIN asset_dictionary a ON a.asset_id=i.asset_id
      LEFT JOIN address_dictionary issuer ON issuer.address_id=i.issuer_id
      ORDER BY i.block_index DESC,i.event_index DESC`,
@@ -94,7 +94,7 @@ export function listDispensers(db: D1Database, address: string, p: Page): Promis
        (SELECT CAST(quote.value AS REAL) FROM broadcasts quote WHERE quote.source_id=d.oracle_address_id AND quote.status='valid' ORDER BY quote.block_index DESC,quote.tx_index DESC LIMIT 1) oracle_price,
        (SELECT quote.block_time FROM broadcasts quote WHERE quote.source_id=d.oracle_address_id AND quote.status='valid' ORDER BY quote.block_index DESC,quote.tx_index DESC LIMIT 1) oracle_price_block_time,
        (SELECT substr(quote.text,instr(quote.text,'-')+1) FROM broadcasts quote WHERE quote.source_id=d.oracle_address_id AND quote.status='valid' ORDER BY quote.block_index DESC,quote.tx_index DESC LIMIT 1) oracle_fiat
-     FROM page JOIN dispensers d ON d.tx_index=page.tx_index
+     FROM page CROSS JOIN dispensers d ON d.tx_index=page.tx_index
      LEFT JOIN address_dictionary source ON source.address_id=d.source_id
      LEFT JOIN asset_dictionary asset ON asset.asset_id=d.asset_id
      LEFT JOIN address_dictionary oracle ON oracle.address_id=d.oracle_address_id
@@ -121,7 +121,7 @@ export function listDispenses(db: D1Database, address: string, p: Page): Promise
        destination.address destination,asset.asset,d.dispense_quantity_normalized,
        LOWER(HEX(dispenser.tx_hash)) dispenser_tx_hash,d.btc_amount,d.quote_sats,d.payment_asset_count,
   (SELECT d.quote_sats*price.usd/1e8 FROM prices price WHERE price.currency='BTC' AND price.day=date(d.block_time,'unixepoch')) usd_value
-     FROM page JOIN dispenses d ON d.event_index=page.event_index
+     FROM page CROSS JOIN dispenses d ON d.event_index=page.event_index
      LEFT JOIN address_dictionary source ON source.address_id=d.source_id
      LEFT JOIN address_dictionary destination ON destination.address_id=d.destination_id
      LEFT JOIN asset_dictionary asset ON asset.asset_id=d.asset_id
@@ -147,7 +147,7 @@ export function listIssued(db: D1Database, address: string, p: Page): Promise<Ad
      )
      SELECT dictionary.asset,asset.asset_longname,asset.divisible,asset.locked,issuer.address issuer,
        asset.first_issuance_block_index
-     FROM page JOIN assets asset ON asset.asset_id=page.asset_id
+     FROM page CROSS JOIN assets asset ON asset.asset_id=page.asset_id
      JOIN asset_dictionary dictionary ON dictionary.asset_id=asset.asset_id
      LEFT JOIN address_dictionary issuer ON issuer.address_id=asset.issuer_id
      ORDER BY asset.first_issuance_block_index DESC,asset.asset_id DESC`,

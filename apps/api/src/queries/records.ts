@@ -8,24 +8,29 @@
 import type { RecordKind, RecordRowMap, CancelRow, DispenserRefillRow, PoolLiquidityRow } from "@xcp/shared/records";
 import { q, one } from "#api/db";
 
+// Each feed picks its page off the block index alone, then joins identities for those rows only. CROSS JOIN is
+// what guarantees it: with a plain JOIN, SQLite may walk the whole table and probe the page for every row.
 const TRANSACTION_FEED_SQL = `WITH page AS (
   SELECT tx_index FROM transactions ORDER BY block_index DESC,tx_index DESC LIMIT ? OFFSET ?
 )
 SELECT LOWER(HEX(tx.tx_hash)) tx_hash,tx.tx_index,tx.block_index,tx.block_time,
   source.address source,destination.address destination,tx.btc_amount,tx.fee,tx.supported
-FROM page JOIN transactions tx ON tx.tx_index=page.tx_index
+FROM page CROSS JOIN transactions tx ON tx.tx_index=page.tx_index
 LEFT JOIN address_dictionary source ON source.address_id=tx.source_id
 LEFT JOIN address_dictionary destination ON destination.address_id=tx.destination_id
 ORDER BY tx.block_index DESC,tx.tx_index DESC`;
 
-const SEND_FEED_SQL = `SELECT LOWER(HEX(send.tx_hash)) tx_hash,send.block_index,send.block_time,
+const SEND_FEED_SQL = `WITH page AS (
+  SELECT event_index FROM sends ORDER BY block_index DESC,event_index DESC LIMIT ? OFFSET ?
+)
+SELECT LOWER(HEX(send.tx_hash)) tx_hash,send.block_index,send.block_time,
   source.address source,destination.address destination,asset.asset,send.quantity_normalized,
   send.send_type,send.status,send.memo
-FROM sends send
+FROM page CROSS JOIN sends send ON send.event_index=page.event_index
 LEFT JOIN address_dictionary source ON source.address_id=send.source_id
 LEFT JOIN address_dictionary destination ON destination.address_id=send.destination_id
 LEFT JOIN asset_dictionary asset ON asset.asset_id=send.asset_id
-ORDER BY send.block_index DESC,send.event_index DESC LIMIT ? OFFSET ?`;
+ORDER BY send.block_index DESC,send.event_index DESC`;
 
 const ISSUANCE_FEED_SQL = `WITH page AS (
   SELECT event_index FROM issuances ORDER BY block_index DESC,event_index DESC LIMIT ? OFFSET ?
@@ -33,7 +38,7 @@ const ISSUANCE_FEED_SQL = `WITH page AS (
 SELECT LOWER(HEX(issuance.tx_hash)) tx_hash,issuance.block_index,issuance.block_time,
   asset.asset,issuance.asset_longname,source.address source,issuer.address issuer,issuance.quantity_normalized,
   issuance.transfer,issuance.divisible,issuance.locked,issuance.description,issuance.asset_events,issuance.status
-FROM page JOIN issuances issuance ON issuance.event_index=page.event_index
+FROM page CROSS JOIN issuances issuance ON issuance.event_index=page.event_index
 LEFT JOIN asset_dictionary asset ON asset.asset_id=issuance.asset_id
 LEFT JOIN address_dictionary source ON source.address_id=issuance.source_id
 LEFT JOIN address_dictionary issuer ON issuer.address_id=issuance.issuer_id
@@ -54,7 +59,7 @@ SELECT LOWER(HEX(dispenser.tx_hash)) tx_hash,dispenser.block_index,dispenser.blo
   source.address source,asset.asset,dispenser.give_quantity_normalized,dispenser.give_remaining_normalized,
   dispenser.satoshirate,dispenser.satoshirate_normalized,dispenser.dispense_count,dispenser.status,
   dispenser.escrow_quantity,dispenser.closed_block_index,${DISPENSER_ORACLE_SQL}
-FROM page JOIN dispensers dispenser ON dispenser.tx_index=page.tx_index
+FROM page CROSS JOIN dispensers dispenser ON dispenser.tx_index=page.tx_index
 LEFT JOIN address_dictionary source ON source.address_id=dispenser.source_id
 LEFT JOIN asset_dictionary asset ON asset.asset_id=dispenser.asset_id
 LEFT JOIN address_dictionary oracle ON oracle.address_id=dispenser.oracle_address_id
@@ -67,7 +72,7 @@ SELECT LOWER(HEX(dispense.tx_hash)) tx_hash,dispense.block_index,dispense.block_
   source.address source,destination.address destination,asset.asset,dispense.dispense_quantity_normalized,
   LOWER(HEX(parent.tx_hash)) dispenser_tx_hash,dispense.btc_amount,dispense.quote_sats,dispense.payment_asset_count,
   (SELECT dispense.quote_sats*price.usd/1e8 FROM prices price WHERE price.currency='BTC' AND price.day=date(dispense.block_time,'unixepoch')) usd_value
-FROM page JOIN dispenses dispense ON dispense.event_index=page.event_index
+FROM page CROSS JOIN dispenses dispense ON dispense.event_index=page.event_index
 LEFT JOIN address_dictionary source ON source.address_id=dispense.source_id
 LEFT JOIN address_dictionary destination ON destination.address_id=dispense.destination_id
 LEFT JOIN asset_dictionary asset ON asset.asset_id=dispense.asset_id
@@ -79,7 +84,7 @@ const SWEEP_FEED_SQL = `WITH page AS (
 )
 SELECT LOWER(HEX(sweep.tx_hash)) tx_hash,sweep.block_index,sweep.block_time,source.address source,
   destination.address destination,sweep.flags,sweep.memo,sweep.fee_paid,sweep.status
-FROM page JOIN sweeps sweep ON sweep.tx_index=page.tx_index
+FROM page CROSS JOIN sweeps sweep ON sweep.tx_index=page.tx_index
 LEFT JOIN address_dictionary source ON source.address_id=sweep.source_id
 LEFT JOIN address_dictionary destination ON destination.address_id=sweep.destination_id
 ORDER BY sweep.block_index DESC,sweep.tx_index DESC`;
@@ -89,7 +94,7 @@ const DESTRUCTION_FEED_SQL = `WITH page AS (
 )
 SELECT LOWER(HEX(destruction.tx_hash)) tx_hash,destruction.block_index,destruction.block_time,
   source.address source,asset.asset,destruction.quantity_normalized,destruction.tag,destruction.status
-FROM page JOIN destructions destruction ON destruction.event_index=page.event_index
+FROM page CROSS JOIN destructions destruction ON destruction.event_index=page.event_index
 LEFT JOIN address_dictionary source ON source.address_id=destruction.source_id
 LEFT JOIN asset_dictionary asset ON asset.asset_id=destruction.asset_id
 ORDER BY destruction.block_index DESC,destruction.event_index DESC`;
@@ -99,7 +104,7 @@ const BURN_FEED_SQL = `WITH page AS (
 )
 SELECT LOWER(HEX(burn.tx_hash)) tx_hash,burn.block_index,burn.block_time,source.address source,
   burn.burned_normalized,burn.earned_normalized,burn.status
-FROM page JOIN burns burn ON burn.tx_index=page.tx_index
+FROM page CROSS JOIN burns burn ON burn.tx_index=page.tx_index
 LEFT JOIN address_dictionary source ON source.address_id=burn.source_id
 ORDER BY burn.block_index DESC,burn.tx_index DESC`;
 
@@ -108,7 +113,7 @@ const DIVIDEND_FEED_SQL = `WITH page AS (
 )
 SELECT LOWER(HEX(dividend.tx_hash)) tx_hash,dividend.block_index,dividend.block_time,source.address source,
   asset.asset,dividend_asset.asset dividend_asset,dividend.quantity_per_unit_normalized,dividend.status
-FROM page JOIN dividends dividend ON dividend.tx_index=page.tx_index
+FROM page CROSS JOIN dividends dividend ON dividend.tx_index=page.tx_index
 LEFT JOIN address_dictionary source ON source.address_id=dividend.source_id
 LEFT JOIN asset_dictionary asset ON asset.asset_id=dividend.asset_id
 LEFT JOIN asset_dictionary dividend_asset ON dividend_asset.asset_id=dividend.dividend_asset_id
@@ -120,7 +125,7 @@ const BROADCAST_FEED_SQL = `WITH page AS (
 SELECT LOWER(HEX(broadcast.tx_hash)) tx_hash,broadcast.block_index,broadcast.block_time,
   source.address source,broadcast.timestamp,broadcast.value,broadcast.text,broadcast.locked,
   broadcast.mime_type,broadcast.status
-FROM page JOIN broadcasts broadcast ON broadcast.tx_index=page.tx_index
+FROM page CROSS JOIN broadcasts broadcast ON broadcast.tx_index=page.tx_index
 LEFT JOIN address_dictionary source ON source.address_id=broadcast.source_id
 ORDER BY broadcast.block_index DESC,broadcast.tx_index DESC`;
 
@@ -132,7 +137,7 @@ SELECT LOWER(HEX(fairminter.tx_hash)) tx_hash,fairminter.block_index,fairminter.
   fairminter.quantity_by_price,fairminter.hard_cap,fairminter.soft_cap,fairminter.pool_quantity,
   fairminter.lp_asset,fairminter.divisible,fairminter.earned_quantity,fairminter.paid_quantity,
   fairminter.status
-FROM page JOIN fairminters fairminter ON fairminter.tx_index=page.tx_index
+FROM page CROSS JOIN fairminters fairminter ON fairminter.tx_index=page.tx_index
 LEFT JOIN address_dictionary source ON source.address_id=fairminter.source_id
 LEFT JOIN asset_dictionary asset ON asset.asset_id=fairminter.asset_id
 ORDER BY fairminter.block_index DESC,fairminter.tx_index DESC`;
@@ -144,7 +149,7 @@ SELECT LOWER(HEX(fairmint.tx_hash)) tx_hash,fairmint.block_index,fairmint.block_
   source.address source,LOWER(HEX(fairminter.tx_hash)) fairminter_tx_hash,asset.asset,
   fairmint.earn_quantity,fairmint.paid_quantity,COALESCE(asset_state.divisible,0) divisible,
   fairmint.status
-FROM page JOIN fairmints fairmint ON fairmint.event_index=page.event_index
+FROM page CROSS JOIN fairmints fairmint ON fairmint.event_index=page.event_index
 LEFT JOIN address_dictionary source ON source.address_id=fairmint.source_id
 LEFT JOIN fairminters fairminter ON fairminter.tx_index=fairmint.fairminter_tx_index
 LEFT JOIN asset_dictionary asset ON asset.asset_id=fairmint.asset_id
@@ -158,7 +163,7 @@ SELECT LOWER(HEX(btcpay.tx_hash)) tx_hash,btcpay.block_index,btcpay.block_time,
   source.address source,destination.address destination,
   LOWER(HEX(match.tx0_hash)||'_'||HEX(match.tx1_hash)) order_match_id,
   btcpay.btc_amount_normalized,btcpay.status
-FROM page JOIN btcpays btcpay ON btcpay.event_index=page.event_index
+FROM page CROSS JOIN btcpays btcpay ON btcpay.event_index=page.event_index
 LEFT JOIN address_dictionary source ON source.address_id=btcpay.source_id
 LEFT JOIN address_dictionary destination ON destination.address_id=btcpay.destination_id
 LEFT JOIN order_matches match ON match.tx0_index=btcpay.order_match_tx0_index
@@ -171,7 +176,7 @@ const BET_FEED_SQL = `WITH page AS (
 SELECT LOWER(HEX(bet.tx_hash)) tx_hash,bet.block_index,bet.block_time,source.address source,
   feed.address feed_address,bet.bet_type,bet.deadline,bet.wager_quantity,bet.counterwager_quantity,
   bet.target_value,bet.leverage,bet.status
-FROM page JOIN bets bet ON bet.tx_index=page.tx_index
+FROM page CROSS JOIN bets bet ON bet.tx_index=page.tx_index
 LEFT JOIN address_dictionary source ON source.address_id=bet.source_id
 LEFT JOIN address_dictionary feed ON feed.address_id=bet.feed_address_id
 ORDER BY bet.block_index DESC,bet.tx_index DESC`;
@@ -183,7 +188,7 @@ const BET_MATCH_FEED_SQL = `WITH page AS (
 SELECT LOWER(HEX(match.tx0_hash)||'_'||HEX(match.tx1_hash)) id,match.block_index,match.block_time,
   tx0.address tx0_address,tx1.address tx1_address,feed.address feed_address,
   match.forward_quantity,match.backward_quantity,match.status
-FROM page JOIN bet_matches match ON match.tx0_index=page.tx0_index AND match.tx1_index=page.tx1_index
+FROM page CROSS JOIN bet_matches match ON match.tx0_index=page.tx0_index AND match.tx1_index=page.tx1_index
 LEFT JOIN address_dictionary tx0 ON tx0.address_id=match.tx0_address_id
 LEFT JOIN address_dictionary tx1 ON tx1.address_id=match.tx1_address_id
 LEFT JOIN address_dictionary feed ON feed.address_id=match.feed_address_id
@@ -194,7 +199,7 @@ const RPS_FEED_SQL = `WITH page AS (
 )
 SELECT LOWER(HEX(rps.tx_hash)) tx_hash,rps.block_index,rps.block_time,source.address source,
   rps.possible_moves,rps.wager,rps.expiration,rps.status
-FROM page JOIN rps ON rps.tx_index=page.tx_index
+FROM page CROSS JOIN rps ON rps.tx_index=page.tx_index
 LEFT JOIN address_dictionary source ON source.address_id=rps.source_id
 ORDER BY rps.block_index DESC,rps.tx_index DESC`;
 
@@ -204,7 +209,7 @@ const RPS_MATCH_FEED_SQL = `WITH page AS (
 )
 SELECT LOWER(HEX(match.tx0_hash)||'_'||HEX(match.tx1_hash)) id,match.block_index,match.block_time,
   tx0.address tx0_address,tx1.address tx1_address,match.possible_moves,match.wager,match.status
-FROM page JOIN rps_matches match ON match.tx0_index=page.tx0_index AND match.tx1_index=page.tx1_index
+FROM page CROSS JOIN rps_matches match ON match.tx0_index=page.tx0_index AND match.tx1_index=page.tx1_index
 LEFT JOIN address_dictionary tx0 ON tx0.address_id=match.tx0_address_id
 LEFT JOIN address_dictionary tx1 ON tx1.address_id=match.tx1_address_id
 ORDER BY match.block_index DESC,match.tx0_index DESC,match.tx1_index DESC`;
@@ -215,7 +220,7 @@ const POOL_FEED_SQL = `WITH page AS (
 )
 SELECT pool.lp_asset,pool.pair,asset_a.asset asset_a,asset_b.asset asset_b,pool.reserve_a,
   pool.reserve_b,pool.lp_supply,pool.price,pool.status,pool.block_index
-FROM page JOIN pools pool ON pool.asset_a_id=page.asset_a_id AND pool.asset_b_id=page.asset_b_id
+FROM page CROSS JOIN pools pool ON pool.asset_a_id=page.asset_a_id AND pool.asset_b_id=page.asset_b_id
 LEFT JOIN asset_dictionary asset_a ON asset_a.asset_id=pool.asset_a_id
 LEFT JOIN asset_dictionary asset_b ON asset_b.asset_id=pool.asset_b_id
 ORDER BY pool.block_index DESC,pool.asset_a_id DESC,pool.asset_b_id DESC`;
@@ -226,7 +231,7 @@ const POOL_MATCH_FEED_SQL = `WITH page AS (
 SELECT LOWER(HEX(match.tx_hash)) tx_hash,match.block_index,match.block_time,source.address source,
   match.lp_asset,match.pair,forward.asset forward_asset,match.forward_quantity,
   backward.asset backward_asset,match.backward_quantity,match.fee_quantity,match.fee_bps
-FROM page JOIN pool_matches match ON match.event_index=page.event_index
+FROM page CROSS JOIN pool_matches match ON match.event_index=page.event_index
 LEFT JOIN address_dictionary source ON source.address_id=match.source_id
 LEFT JOIN asset_dictionary forward ON forward.asset_id=match.forward_asset_id
 LEFT JOIN asset_dictionary backward ON backward.asset_id=match.backward_asset_id
@@ -237,7 +242,7 @@ const CANCEL_FEED_SQL = `WITH page AS (
 )
 SELECT LOWER(HEX(cancel.tx_hash)) tx_hash,cancel.block_index,cancel.block_time,source.address source,
   LOWER(HEX(parent.tx_hash)) offer_hash,cancel.status
-FROM page JOIN cancels cancel ON cancel.tx_index=page.tx_index
+FROM page CROSS JOIN cancels cancel ON cancel.tx_index=page.tx_index
 LEFT JOIN address_dictionary source ON source.address_id=cancel.source_id
 LEFT JOIN transactions parent ON parent.tx_index=cancel.offer_tx_index
 ORDER BY cancel.block_index DESC,cancel.tx_index DESC`;
@@ -250,7 +255,7 @@ SELECT LOWER(HEX(liquidity.tx_hash)) tx_hash,liquidity.block_index,liquidity.blo
   source.address source,liquidity.kind,asset_a.asset asset_a,asset_b.asset asset_b,
   liquidity.quantity_a,liquidity.quantity_b,liquidity.quantity_minted,
   liquidity.quantity_destroyed,liquidity.status
-FROM page JOIN pool_liquidity liquidity ON liquidity.event_index=page.event_index
+FROM page CROSS JOIN pool_liquidity liquidity ON liquidity.event_index=page.event_index
 LEFT JOIN address_dictionary source ON source.address_id=liquidity.source_id
 LEFT JOIN asset_dictionary asset_a ON asset_a.asset_id=liquidity.asset_a_id
 LEFT JOIN asset_dictionary asset_b ON asset_b.asset_id=liquidity.asset_b_id

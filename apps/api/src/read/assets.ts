@@ -2,13 +2,19 @@
  *  market data (xcpdex), and the research reads (collector cohort, holder quality). Handlers stay thin:
  *  parse → query (queries/assets.ts owns the SQL) → respond. The BigInt supply derivation and the
  *  config-driven scoring composition are business logic and live here; every DB statement is a query fn. */
-import type { AssetDetail, AssetActivityMonth, RatingsOverview } from "@xcp/shared/assets";
+import type {
+  AssetActiveUser,
+  AssetCohortRow,
+  AssetDetail,
+  AssetActivityMonth,
+  RatingsOverview,
+} from "@xcp/shared/assets";
 import { primaryDatabase } from "#api/db";
 import { fetchExternalMetadata } from "#api/integrations/external-metadata";
 import { parseOrdinalsContentUrl } from "#api/integrations/ordinals";
 import { boundedInteger } from "#api/http/numbers";
 import { limitAssetListMiss } from "#api/http/rate-budget";
-import { router, J, lim, off, round, cached } from "#api/read/respond";
+import { router, J, lim, off, round, cached, cachedPart } from "#api/read/respond";
 import { scoreConviction, convictionScore } from "#api/reputation/score";
 import { assetActivityOutlook } from "#api/reputation/activity-outlook";
 import { assetRating } from "#api/reputation/rating";
@@ -399,16 +405,15 @@ assets.get("/v2/assets/:asset/active-users", async (c) => {
   const asset = c.req.param("asset").toUpperCase();
   const limit = lim(c, 15, 50);
   if (!(await coreAssetExists(c.env.CORE_DB, asset))) return J(c, { result: [] }, 60);
-  const produce = async () => ({ result: await coreAssetActiveUsers(c.env.CORE_DB, asset, limit) });
-  if (limit === 15 || limit === 50) {
-    return cached(
-      c,
-      `asset:active-users:1:${asset}:${limit}`,
-      { ttl: 21600, edge: 600, swr: 86400, singleFlight: true },
-      produce,
-    );
-  }
-  return J(c, await produce(), 300);
+  return cachedPart(
+    c,
+    `asset:active-users:1:${asset}:50`,
+    { ttl: 21600, edge: 600, swr: 86400, singleFlight: true },
+    async (): Promise<{ result: AssetActiveUser[] }> => ({
+      result: await coreAssetActiveUsers(c.env.CORE_DB, asset, 50),
+    }),
+    ({ result }) => ({ result: result.slice(0, limit) }),
+  );
 });
 
 // CIP-25 JSON descriptor: a description that points to a .json file (optionally `;<sha256>`, and the legacy
@@ -587,16 +592,15 @@ assets.get("/v2/assets/:asset/cohort", async (c) => {
   const asset = c.req.param("asset").toUpperCase();
   const limit = lim(c, 18, 36);
   if (!(await coreAssetExists(c.env.CORE_DB, asset))) return J(c, { result: [] }, 60);
-  const produce = async () => ({ result: await coreAssetCohort(c.env.CORE_DB, asset, limit) });
-  if (limit === 18 || limit === 36) {
-    return cached(
-      c,
-      `asset:cohort:1:${asset}:${limit}`,
-      { ttl: 21600, edge: 600, swr: 86400, singleFlight: true },
-      produce,
-    );
-  }
-  return J(c, await produce(), 3600);
+  return cachedPart(
+    c,
+    `asset:cohort:1:${asset}:36`,
+    { ttl: 21600, edge: 600, swr: 86400, singleFlight: true },
+    async (): Promise<{ result: AssetCohortRow[] }> => ({
+      result: await coreAssetCohort(c.env.CORE_DB, asset, 36),
+    }),
+    ({ result }) => ({ result: result.slice(0, limit) }),
+  );
 });
 
 // The Related tab's two strips — each related asset carries WHY it's related: the % of the subject's
