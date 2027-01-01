@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { priceIndex } from "#api/card-market/price-index";
 import { CARD_MARKET_CACHE_KEY, CARD_MARKET_SALES_CACHE_KEY, refreshCardMarket } from "#api/card-market/refresh";
-import { resales, type CardSale } from "#api/card-market/report";
+import { cardMarketReport, resales, type CardSale } from "#api/card-market/report";
 import { parseDigirareFill } from "#api/integrations/digirare";
 import type { CardMarketReport, CardMarketSalesPlot } from "@xcp/shared/card-market";
 
@@ -190,6 +190,45 @@ test("a resale needs the same wallet, the same card and more than a day", () => 
       { at: 9 * DAY, profit: false },
     ],
   );
+});
+
+test("the spread follows each early collection through 2021 and to the past year", () => {
+  const at = Date.UTC(2027, 0, 1) / 1000;
+  const sale = (assetId: number, when: number, usd: number, quantity = 1): CardSale => ({
+    assetId,
+    at: when / 1000,
+    venue: "dex",
+    currency: "XCP",
+    total: 1,
+    usd,
+    quantity,
+    buyer: 1,
+    seller: 2,
+  });
+  const { spread } = cardMarketReport({
+    cards: new Map([
+      [1, { asset: "FOWCARD", tags: ["force-of-will"], copies: 10 }],
+      [2, { asset: "LATER", tags: ["fake-rare"], copies: 10 }],
+    ]),
+    rarePepes: [],
+    sales: [
+      sale(1, Date.UTC(2021, 7, 3), 100),
+      sale(1, Date.UTC(2021, 7, 9), 600, 2),
+      sale(1, Date.UTC(2021, 7, 20), 200),
+      sale(1, Date.UTC(2021, 8, 1), 50, 0.1),
+      sale(2, Date.UTC(2021, 8, 1), 900),
+      sale(1, Date.UTC(2026, 5, 1), 25),
+    ],
+    bitcoin: [],
+    stamps: { art: 0, makers: 0, months: [] },
+    now: at,
+  });
+  const force = spread.collections.find(({ tag }) => tag === "force-of-will")!;
+  assert.equal(spread.from, "2021-01");
+  assert.deepEqual(force.months_usd, [0, 0, 0, 0, 0, 0, 0, 900, 0, 0, 0, 0]);
+  assert.deepEqual(force.then, { sales: 3, typical_usd: 200 });
+  assert.deepEqual(force.recent, { sales: 1, typical_usd: 25 });
+  assert.ok(!spread.collections.some(({ tag }) => tag === "fake-rare"));
 });
 
 test("a Digirare sale counts once confirmed and is refused when malformed", () => {
