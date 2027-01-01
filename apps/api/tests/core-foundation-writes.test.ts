@@ -9,6 +9,8 @@ import { createIdentitySet, dictionaryStatements } from "#api/indexer/dictionari
 import { applyCoreBalanceDeltas } from "#api/indexer/balance-store";
 import { dispatch } from "#api/indexer/events/dispatch";
 import type { Ctx, Ev, Stmt } from "#api/indexer/events/context";
+import { crawlAssetSupply } from "#api/indexer/asset-supply";
+import { coreDexTradesSql } from "#api/indexer/trades";
 import { pruneCoreSnapshots, rollbackCoreDatabase, syncCoreEvents } from "#api/indexer/sync";
 import { balanceQuantity } from "#api/indexer/codec";
 import { balanceRepairStatements } from "#api/queries/balance-repair";
@@ -2335,4 +2337,118 @@ test("migration 0106 retires graph_edges tables and dirty triggers cleanly", () 
     .all();
   assert.deepEqual(remaining, []);
   database.close();
+});
+
+test("rollback withdraws the trade of a match whose payment was orphaned", async () => {
+  const database = new DatabaseSync(":memory:");
+  database.exec(CORE_DDL);
+  database.exec("INSERT INTO reorg_undo_state VALUES(1,0)");
+  const db = d1(database);
+  const hash = (byte: string) => byte.repeat(32);
+  const match = (first: string, second: string, index: number, status: string, block: number) =>
+    event(
+      "ORDER_MATCH",
+      {
+        tx0_index: index,
+        tx1_index: index + 1,
+        tx0_hash: hash(first),
+        tx1_hash: hash(second),
+        tx0_address: "maker",
+        tx1_address: "taker",
+        forward_asset: "XCP",
+        forward_quantity: "100000000",
+        backward_asset: "BTC",
+        backward_quantity: "2000",
+        status,
+        block_index: block,
+      },
+      index,
+    );
+  const settled = context();
+  for (const [index, byte] of [
+    [20, "b1"],
+    [21, "b2"],
+  ] as const) {
+    dispatch(event("NEW_TRANSACTION", { tx_index: index, tx_hash: hash(byte), source: "maker" }, index), settled);
+  }
+  dispatch(match("a1", "a2", 10, "completed", 99), settled);
+  dispatch(match("b1", "b2", 20, "pending", 100), settled);
+  await executeCore(database, settled);
+
+  // Block 101 pays for the second match and completes a third one of its own.
+  const orphan = context();
+  dispatch(
+    event(
+      "BTC_PAY",
+      {
+        tx_index: 30,
+        tx_hash: hash("c1"),
+        source: "taker",
+        destination: "maker",
+        order_match_id: `${hash("b1")}_${hash("b2")}`,
+        btc_amount: "2000",
+        status: "valid",
+        block_index: 101,
+      },
+      30,
+    ),
+    orphan,
+  );
+  dispatch(match("d1", "d2", 40, "completed", 101), orphan);
+  await execute(database, dictionaryStatements(orphan.identities));
+  await writeWithUndo(
+    db,
+    orphan.stmts.map((statement) => ({ statement: statement(db), block: 101 })),
+  );
+  database.prepare(coreDexTradesSql()).run(0, 101);
+  const refs = () =>
+    database
+      .prepare("SELECT substr(ref,1,2) ref FROM trades ORDER BY ref")
+      .all()
+      .map((row) => row.ref);
+  assert.deepEqual(refs(), ["a1", "b1", "d1"]);
+
+  await rollbackCoreDatabase(db, 100, 20);
+  assert.deepEqual(refs(), ["a1"]);
+  assert.equal(
+    database.prepare("SELECT status FROM order_matches WHERE tx0_hash=?").get(Buffer.from(hash("b1"), "hex"))?.status,
+    "pending",
+  );
+});
+
+test("rollback recounts the supply of every asset the orphan blocks issued or destroyed", async () => {
+  const database = new DatabaseSync(":memory:");
+  database.exec(CORE_DDL);
+  database.exec(`INSERT INTO reorg_undo_state VALUES(1,0);
+    INSERT INTO asset_dictionary(asset_id,asset) VALUES(901,'BURNED'),(902,'KEPT'),(903,'ISSUED');
+    INSERT INTO assets(asset_id,divisible,supply,supply_normalized) VALUES(901,0,'6','6'),(902,0,'10','10'),(903,0,'15','15');
+    INSERT INTO blocks(block_index) VALUES(100),(101);
+    INSERT INTO issuances(event_index,tx_index,tx_hash,msg_index,block_index,asset_id,quantity,status) VALUES
+      (1,1,randomblob(32),0,90,901,'10','valid'),(2,2,randomblob(32),0,90,902,'10','valid'),
+      (3,3,randomblob(32),0,90,903,'10','valid'),(4,4,randomblob(32),0,101,903,'5','valid');
+    INSERT INTO destructions(event_index,tx_index,tx_hash,block_index,asset_id,quantity,status) VALUES
+      (5,5,randomblob(32),101,901,'4','valid'),
+      (6,6,randomblob(32),101,(SELECT asset_id FROM asset_dictionary WHERE asset='XCP'),'7','valid');
+    INSERT INTO core_state(key,value) VALUES('asset_supply_done','1'),('asset_derived_tip','101'),
+      ('fairminters_full_repair_block','101');`);
+  const db = d1(database);
+  await rollbackCoreDatabase(db, 100, 4);
+
+  // XCP is never queued: its supply is not issuances less destructions.
+  assert.deepEqual(
+    database
+      .prepare("SELECT asset_id FROM asset_supply_dirty ORDER BY asset_id")
+      .all()
+      .map((row) => row.asset_id),
+    [901, 903],
+  );
+  const { derived } = await crawlAssetSupply({ CORE_DB: db } as unknown as Env);
+  assert.equal(derived, undefined, "XCP supply reruns although the tip fell");
+  assert.deepEqual(
+    database
+      .prepare("SELECT supply FROM assets WHERE asset_id>900 ORDER BY asset_id")
+      .all()
+      .map((row) => row.supply),
+    ["10", "10", "10"],
+  );
 });

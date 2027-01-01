@@ -579,6 +579,20 @@ async function deleteAbove(db: D1Database, table: string, block: number): Promis
 
 /** Reverse committed orphan balance deltas before deleting their provenance. */
 export async function rollbackCoreDatabase(db: D1Database, rollbackTo: number, rollbackIndex: number): Promise<void> {
+  // The journal still knows which matches the orphan blocks settled, so drop their trades before it is consumed.
+  // A match keeps its own block when a later payment completes it, so a height filter cannot find them.
+  await db
+    .prepare(
+      `DELETE FROM trades WHERE venue='dex' AND ref IN (
+         SELECT lower(hex(match.tx0_hash))||'_'||lower(hex(match.tx1_hash))
+         FROM reorg_undo undo JOIN order_matches match
+           ON match.tx0_index=json_extract(undo.row_key,'$.tx0_index')
+          AND match.tx1_index=json_extract(undo.row_key,'$.tx1_index')
+         WHERE undo.block_index>? AND undo.table_name='order_matches'
+           AND json_extract(undo.before_row,'$.status') IS NOT 'completed')`,
+    )
+    .bind(rollbackTo)
+    .run();
   await restoreUndo(db, rollbackTo);
   const restores = await balanceRollbackStatements(db, rollbackTo, rollbackIndex);
   for (let offset = 0; offset < restores.length; offset += DB_BATCH) {
@@ -613,6 +627,24 @@ export async function rollbackCoreDatabase(db: D1Database, rollbackTo: number, r
     "rps_matches",
     "blocks",
   ];
+  // Supply is issuances less destructions, so both need recounting once the orphan rows are gone. XCP has its
+  // own formula, which reruns whenever the tip passes asset_derived_tip.
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO asset_supply_dirty(asset_id)
+         SELECT asset_id FROM (
+           SELECT asset_id FROM destructions WHERE block_index>?1
+           UNION SELECT asset_id FROM issuances WHERE block_index>?1
+         ) WHERE asset_id IS NOT NULL
+           AND asset_id IS NOT (SELECT asset_id FROM asset_dictionary WHERE asset='XCP')
+         ON CONFLICT(asset_id) DO NOTHING`,
+      )
+      .bind(rollbackTo),
+    db
+      .prepare(`UPDATE core_state SET value='-1' WHERE key='asset_derived_tip' AND CAST(value AS INTEGER)>?`)
+      .bind(rollbackTo),
+  ]);
   for (const table of tables) await deleteAbove(db, table, rollbackTo);
   await db.prepare(`DELETE FROM trades WHERE venue IN ('dex','dispense') AND block_index>?`).bind(rollbackTo).run();
   await db
