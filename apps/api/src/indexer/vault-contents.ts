@@ -14,12 +14,14 @@
  *   - contents_asset/_qty  — the wrapped card and its ACTUAL normalized quantity (kills the qty=1
  *                            hardcode; a vault can hold N units of one card).
  *   - cracked_at           — block_time the card was first sent OR SWEPT back out (the vault went empty).
+ *                            Never set for an edition token, which stands for many vaults (emblem-editions.ts).
  *   - cracker_address      — the BTC address that received it: the value-puller, our bad-actor lead.
  *
  * Event-touched vaults are repaired first from a durable dirty queue. A slower rowid-cursor sweep remains
  * as a reconciliation backstop because vaults can crack long after minting and derived state must self-heal.
  */
 import type { Env } from "#api/env";
+import { editionCards, editionContractIds } from "#api/indexer/emblem-editions";
 import {
   completeVaultContentBatch,
   restoreVaultContentBatch,
@@ -197,7 +199,22 @@ export async function classifyVaults(env: Env): Promise<Record<string, unknown>>
       rows.filter((row) => everIn(row.btc_address).size > 1).map((row) => row.rowid),
     );
 
-    const classify = ({ rowid, btc_address: address }: VaultContentRow): Classification => {
+    const editions = await editionContractIds(env.CORE_DB);
+    const cards = await editionCards(
+      env.CORE_DB,
+      rows.filter((row) => editions.has(row.contract_id)).map((row) => row.rowid),
+    );
+
+    const classify = (row: VaultContentRow): Classification => {
+      const found = classifyVault(row);
+      if (!editions.has(row.contract_id)) return found;
+      const copy = { ...found, cracked_at: null, cracker_address: null };
+      const card = cards.get(row.rowid);
+      if (!card || card === found.contents_asset) return copy;
+      return { ...copy, vault_kind: "single", contents_asset: card, contents_qty: 1 };
+    };
+
+    const classifyVault = ({ rowid, btc_address: address }: VaultContentRow): Classification => {
       const inb = funded.get(address);
       const bal = held.get(address);
       const assets = everIn(address);

@@ -53,7 +53,8 @@ Emblem is multi-chain; we index Counterparty. `indexer/vault-contents.ts` (on-ch
 into `trades.sale_class`: **real** (single CP card, full at sale — the only class attributed to an asset,
 now with true unit quantity), **bundle** (several cards held at its first sale; later airdrops do not count), **scam_cracked** (card sent/swept out before the sale
 — ~0 observed), **scam_empty** (name claims a real CP card but the vault holds nothing on any chain — the
-minted-empty shells), **non_counterparty** (value genuinely on another chain — Namecoin/Ordinals/BTC — NOT
+minted-empty shells; in the collections where one token id is every copy of a card, neither scam class applies,
+since the vault we can see is only one of them), **non_counterparty** (value genuinely on another chain — Namecoin/Ordinals/BTC — NOT
 a scam, just invisible to our Counterparty view). The realized-USD asset signals now count only `real`.
 
 ---

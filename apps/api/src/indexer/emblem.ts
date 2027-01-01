@@ -15,6 +15,7 @@
 import type { Env } from "#api/env";
 import { fetchAlchemyContractNfts } from "#api/integrations/alchemy-nfts";
 import { fetchEtherscanMintLogs } from "#api/integrations/etherscan-logs";
+import { editionContractsKnown, rememberEditionContracts } from "#api/indexer/emblem-editions";
 import { fetchEmblemCuratedCollections } from "#api/integrations/emblem-curated";
 import { fetchEmblemMetadata } from "#api/integrations/emblem-metadata";
 import {
@@ -54,8 +55,9 @@ const LEGACY_CONTRACTS: string[] = [
 
 // Counterparty-bearing Emblem contracts (collectionChain 'xcp' / addressChain BTC / nativeAssets ⊇ XCP|BTC)
 // from /curated, merged with the legacy set above.
-async function counterpartyContracts(): Promise<{ contracts: string[]; complete: boolean }> {
+async function counterpartyContracts(): Promise<{ contracts: string[]; editions: string[]; complete: boolean }> {
   const out = new Set<string>(LEGACY_CONTRACTS.map((a) => a.toLowerCase()));
+  const editions = new Set<string>();
   try {
     const list = await fetchEmblemCuratedCollections();
     for (const c of list) {
@@ -63,11 +65,13 @@ async function counterpartyContracts(): Promise<{ contracts: string[]; complete:
       const isCp =
         c?.collectionChain === "xcp" || c?.addressChain === "BTC" || na.includes("XCP") || na.includes("BTC");
       const address = c?.contracts?.["1"];
-      if (isCp && typeof address === "string" && address.startsWith("0x")) out.add(address.toLowerCase());
+      if (!isCp || typeof address !== "string" || !address.startsWith("0x")) continue;
+      out.add(address.toLowerCase());
+      if (c.collectionType === "ERC1155") editions.add(address.toLowerCase());
     }
-    return { contracts: [...out], complete: true };
+    return { contracts: [...out], editions: [...editions], complete: true };
   } catch {
-    return { contracts: [...out], complete: false };
+    return { contracts: [...out], editions: [...editions], complete: false };
   }
 }
 
@@ -171,11 +175,14 @@ export async function crawlEmblemStep(env: Env): Promise<Record<string, unknown>
   const out: Record<string, unknown> = { enumerated: 0, resolved: 0 };
 
   let contracts = await getCoreStateStringArray(env.CORE_DB, "emblem_contracts");
-  if (!contracts.length) {
+  const editionsKnown = await editionContractsKnown(env.CORE_DB);
+  if (!contracts.length || !editionsKnown) {
     const discovered = await counterpartyContracts();
-    contracts = discovered.contracts;
-    if (discovered.complete && contracts.length)
-      await setCoreState(env.CORE_DB, "emblem_contracts", JSON.stringify(contracts));
+    if (!contracts.length) {
+      contracts = discovered.contracts;
+      if (discovered.complete) await setCoreState(env.CORE_DB, "emblem_contracts", JSON.stringify(contracts));
+    }
+    if (discovered.complete && !editionsKnown) await rememberEditionContracts(env.CORE_DB, discovered.editions);
   }
 
   if (contracts.length && (ak || ek)) {

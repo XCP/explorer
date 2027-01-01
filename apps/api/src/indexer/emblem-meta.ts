@@ -3,7 +3,8 @@
  * Emblem's own /meta API (the same v2.emblemvault.io/meta/{token_id} emblem.ts uses to resolve the BTC
  * address — NOT Alchemy). We only re-fetch the fields we discarded the first time: name, values, fraud.
  *
- * This targets the 'foreign' vaults (empty to our Counterparty-only on-chain view) to split them:
+ * This targets the 'foreign' vaults (empty to our Counterparty-only on-chain view) to split them, and edition
+ * tokens holding several cards, whose name says which one they are (emblem-editions.ts):
  *   - claimed_name/claimed_asset — the leading token of the vault name, resolved against our assets table.
  *     A vault named "PEPECASH | Series 1 #78" CLAIMS the real card PEPECASH.
  *   - content_coins / has_contents — what's actually inside per Emblem (ordinalsbtc, btc, nmc, …). A vault
@@ -13,6 +14,7 @@
  * (marks meta_crawled=1); cron / admin driven.
  */
 import type { Env } from "#api/env";
+import { editionContractIds } from "#api/indexer/emblem-editions";
 import { fetchEmblemMetadata } from "#api/integrations/emblem-metadata";
 
 const PER_RUN = 80; // vaults per step (bounded under the Worker subrequest/CPU budget)
@@ -64,13 +66,15 @@ async function fetchMeta(id: string, contractId: number): Promise<Parsed | null>
 
 /** One bounded, self-draining step: capture Emblem /meta for the next PER_RUN un-crawled 'foreign' vaults. */
 export async function crawlEmblemMeta(env: Env): Promise<Record<string, unknown>> {
+  const editions = await editionContractIds(env.CORE_DB);
   const rows =
     (
       await env.CORE_DB.prepare(
         `SELECT contract_id,token_id FROM emblem_vaults
-         WHERE vault_kind='foreign' AND meta_crawled=0 ORDER BY contract_id,token_id LIMIT ?`,
+         WHERE meta_crawled=0 AND (vault_kind='foreign'
+           OR (vault_kind='multi' AND contract_id IN (SELECT value FROM json_each(?)))) ORDER BY contract_id,token_id LIMIT ?`,
       )
-        .bind(PER_RUN)
+        .bind(JSON.stringify([...editions]), PER_RUN)
         .all<{ contract_id: number; token_id: string }>()
     ).results || [];
 
@@ -94,11 +98,11 @@ export async function crawlEmblemMeta(env: Env): Promise<Record<string, unknown>
 
   // Per row: store the claim + contents, and RESOLVE claimed_asset inline (the leading token bound twice —
   // once as the stored name, once to seek a matching real Counterparty asset; NULL if it isn't one).
-  const stmts = parsed.map((p) => {
+  const stmts = parsed.flatMap((p) => {
     if (p.claimed) out.claims_cp = (out.claims_cp as number) + 1;
     if (p.has) out.has_contents = (out.has_contents as number) + 1;
     if (p.fraud) out.fraud = (out.fraud as number) + 1;
-    return env.CORE_DB.prepare(EMBLEM_META_UPDATE_SQL).bind(
+    const update = env.CORE_DB.prepare(EMBLEM_META_UPDATE_SQL).bind(
       p.claimed,
       p.claimed,
       p.coins,
@@ -107,6 +111,16 @@ export async function crawlEmblemMeta(env: Env): Promise<Record<string, unknown>
       p.contractId,
       p.id,
     );
+    if (!editions.has(p.contractId)) return [update];
+    // What an edition token is called decides what it is, so classify it again.
+    return [
+      update,
+      env.CORE_DB.prepare(
+        `INSERT INTO emblem_vault_contents_dirty(contract_id,token_id)
+         SELECT ?1,?2 WHERE NOT EXISTS (
+           SELECT 1 FROM emblem_vault_contents_dirty WHERE contract_id=?1 AND token_id=?2)`,
+      ).bind(p.contractId, p.id),
+    ];
   });
   for (let i = 0; i < stmts.length; i += 50) await env.CORE_DB.batch(stmts.slice(i, i + 50));
   return out;
