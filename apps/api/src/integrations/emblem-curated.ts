@@ -6,6 +6,7 @@ export interface EmblemCuratedCollection {
   nativeAssets?: string[];
   collectionChain?: string;
   addressChain?: string;
+  collectionType?: string;
   contracts?: Record<string, string>;
 }
 
@@ -23,7 +24,7 @@ export function parseEmblemCuratedCollections(value: unknown): EmblemCuratedColl
     ) {
       throw new Error(`Emblem curated collection ${index} nativeAssets must be a string array`);
     }
-    for (const field of ["collectionChain", "addressChain"] as const) {
+    for (const field of ["collectionChain", "addressChain", "collectionType"] as const) {
       if (collection[field] !== undefined && typeof collection[field] !== "string") {
         throw new Error(`Emblem curated collection ${index} ${field} must be a string`);
       }

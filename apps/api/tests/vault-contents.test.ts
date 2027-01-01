@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { editionContractsKnown, rememberEditionContracts } from "#api/indexer/emblem-editions";
 import { classifyVaults } from "#api/indexer/vault-contents";
 
 class Statement {
@@ -263,6 +264,122 @@ test("a vault's card is what it held at its first sale, whatever was sent to it 
     ["bundle-filled-later", "multi", null, null, null],
     ["unsold", "multi", null, null, null],
     ["swapped", "single", "RAREPEPE", 1, null],
+  ]);
+  sqlite.close();
+});
+
+test("one copy of an edition leaving its vault does not taint the others", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(`
+    CREATE TABLE core_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+    CREATE TABLE blocks(block_index INTEGER PRIMARY KEY,block_time INTEGER);
+    ${SALE_TABLES}
+    CREATE TABLE address_dictionary(address_id INTEGER PRIMARY KEY,address TEXT UNIQUE);
+    CREATE TABLE asset_dictionary(asset_id INTEGER PRIMARY KEY,asset TEXT UNIQUE);
+    CREATE TABLE emblem_vaults(
+      contract_id INTEGER,token_id TEXT,btc_address_id INTEGER,contents_asset_id INTEGER,contents_qty REAL,
+      vault_kind TEXT,funded INTEGER DEFAULT 0,cracked_at INTEGER,cracker_address_id INTEGER,
+      classified INTEGER DEFAULT 0,PRIMARY KEY(contract_id,token_id));
+    CREATE TABLE emblem_vault_contents_dirty(
+      contract_id INTEGER,token_id TEXT,PRIMARY KEY(contract_id,token_id)) WITHOUT ROWID;
+    CREATE TABLE sends(
+      event_index INTEGER PRIMARY KEY,source_id INTEGER,destination_id INTEGER,source_address_id INTEGER,
+      destination_address_id INTEGER,asset_id INTEGER,quantity TEXT,quantity_normalized TEXT,
+      block_index INTEGER,block_time INTEGER);
+    CREATE INDEX idx_sends_source ON sends(source_id,block_index DESC,event_index DESC);
+    CREATE INDEX idx_sends_destination ON sends(destination_id,block_index DESC,event_index DESC);
+    CREATE INDEX idx_sends_source_address ON sends(source_address_id) WHERE source_address_id IS NOT NULL;
+    CREATE INDEX idx_sends_destination_address ON sends(destination_address_id)
+      WHERE destination_address_id IS NOT NULL;
+    CREATE TABLE balances(address_id INTEGER,asset_id INTEGER,quantity TEXT,quantity_normalized TEXT);
+    CREATE TABLE sweeps(source_id INTEGER,destination_id INTEGER,block_time INTEGER);
+    CREATE INDEX idx_sweeps_source ON sweeps(source_id);
+    -- Every send is a debit and a credit in the ledger.
+    CREATE TRIGGER mirror AFTER INSERT ON sends BEGIN
+      INSERT INTO ledger_events(direction,block_index,address_id,asset_id,quantity)
+      VALUES(0,NEW.block_index,NEW.source_id,NEW.asset_id,NEW.quantity),
+            (1,NEW.block_index,NEW.destination_id,NEW.asset_id,NEW.quantity);
+    END;
+    INSERT INTO asset_dictionary VALUES(1,'XCP'),(2,'RAREPEPE'),(3,'AIRDROP'),(4,'PEPEFIBER');
+    INSERT INTO assets VALUES(1,1),(2,0),(3,0),(4,1);
+    INSERT INTO address_dictionary VALUES(20,'funder'),(30,'owner'),(40,'contract');
+  `);
+  const day = (block: number) => block * 600;
+  for (let block = 1; block <= 2000; block++) sqlite.prepare(`INSERT INTO blocks VALUES(?,?)`).run(block, day(block));
+  let event = 0;
+  const vault = (token: string, address: number) => {
+    sqlite.prepare(`INSERT INTO address_dictionary VALUES(?,?)`).run(address, `vault-${token}`);
+    sqlite.prepare(`INSERT INTO emblem_vaults(contract_id,token_id,btc_address_id) VALUES(40,?,?)`).run(token, address);
+    sqlite.prepare(`INSERT INTO emblem_vault_contents_dirty VALUES(40,?)`).run(token);
+  };
+  const send = (from: number, to: number, asset: number, block: number, quantity = "1") =>
+    sqlite
+      .prepare(
+        `INSERT INTO sends(event_index,source_id,destination_id,asset_id,quantity,quantity_normalized,
+           block_index,block_time) VALUES(?,?,?,?,?,?,?,?)`,
+      )
+      .run(++event, from, to, asset, quantity, quantity, block, day(block));
+  const sale = (token: string, block: number) => {
+    sqlite.prepare(`INSERT OR IGNORE INTO ethereum_blocks VALUES(?,?)`).run(block, day(block) + 1);
+    sqlite.prepare(`INSERT INTO emblem_sales VALUES(40,?,?)`).run(token, block);
+  };
+
+  sqlite.exec(`ALTER TABLE emblem_vaults ADD COLUMN claimed_asset_id INTEGER;
+    INSERT INTO address_dictionary VALUES(41,'0xedition')`);
+  const edition = (token: string, address: number, claimed: number | null) => {
+    vault(token, address);
+    sqlite.prepare(`UPDATE emblem_vaults SET contract_id=41,claimed_asset_id=? WHERE token_id=?`).run(claimed, token);
+    sqlite.prepare(`DELETE FROM emblem_vault_contents_dirty WHERE token_id=?`).run(token);
+    sqlite.prepare(`INSERT INTO emblem_vault_contents_dirty VALUES(41,?)`).run(token);
+  };
+  const classified = () =>
+    sqlite
+      .prepare(
+        `SELECT vault.token_id,vault.vault_kind,asset.asset,vault.contents_qty,vault.cracked_at,vault.cracker_address_id
+         FROM emblem_vaults vault LEFT JOIN asset_dictionary asset ON asset.asset_id=vault.contents_asset_id
+         ORDER BY vault.rowid`,
+      )
+      .all()
+      .map((row) => Object.values(row));
+
+  edition("redeemed", 100, null);
+  send(20, 100, 2, 10);
+  send(100, 30, 2, 60);
+  edition("empty-but-named", 101, 2);
+  edition("several-but-named", 102, 4);
+  send(20, 102, 3, 10);
+  send(20, 102, 4, 11);
+  edition("intact", 103, null);
+  send(20, 103, 2, 10);
+  vault("one-of-one", 104);
+  send(20, 104, 2, 10);
+  send(104, 30, 2, 60);
+  vault("empty-claim", 105);
+  sqlite.exec(`UPDATE emblem_vaults SET claimed_asset_id=2 WHERE token_id='empty-claim'`);
+
+  const env = { CORE_DB: d1(sqlite) } as never;
+  await classifyVaults(env);
+  assert.deepEqual(classified()[0], ["redeemed", "single", "RAREPEPE", 1, day(60), 30]);
+
+  // Learning which contracts are editions queues only what it can change.
+  assert.equal(await editionContractsKnown(d1(sqlite)), false);
+  await rememberEditionContracts(d1(sqlite), ["0xedition"]);
+  assert.equal(await editionContractsKnown(d1(sqlite)), true);
+  assert.deepEqual(
+    sqlite
+      .prepare(`SELECT token_id FROM emblem_vault_contents_dirty ORDER BY token_id`)
+      .all()
+      .map((r) => r.token_id),
+    ["empty-but-named", "redeemed", "several-but-named"],
+  );
+  await classifyVaults(env);
+  assert.deepEqual(classified(), [
+    ["redeemed", "single", "RAREPEPE", 1, null, null],
+    ["empty-but-named", "single", "RAREPEPE", 1, null, null],
+    ["several-but-named", "single", "PEPEFIBER", 1, null, null],
+    ["intact", "single", "RAREPEPE", 1, null, null],
+    ["one-of-one", "single", "RAREPEPE", 1, day(60), 30],
+    ["empty-claim", "foreign", null, null, null, null],
   ]);
   sqlite.close();
 });
