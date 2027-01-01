@@ -36,7 +36,11 @@ function database(): DatabaseSync {
     CREATE TABLE entity_dictionary(entity_id INTEGER PRIMARY KEY,entity_type TEXT,entity_key TEXT);
     CREATE TABLE asset_dictionary(asset_id INTEGER PRIMARY KEY,asset TEXT);
     CREATE TABLE asset_signals(asset_id INTEGER PRIMARY KEY,supply REAL,low_quality INTEGER);
-    CREATE TABLE assets(asset_id INTEGER PRIMARY KEY,issuer_id INTEGER,supply_normalized TEXT);
+    CREATE TABLE assets(asset_id INTEGER PRIMARY KEY,issuer_id INTEGER,supply_normalized TEXT,divisible INTEGER DEFAULT 0);
+    CREATE TABLE address_signals(address_id INTEGER PRIMARY KEY,is_burn INTEGER);
+    CREATE INDEX idx_address_signals_burns ON address_signals(address_id) WHERE is_burn=1;
+    CREATE TABLE balances(address_id INTEGER,asset_id INTEGER,quantity TEXT);
+    CREATE UNIQUE INDEX idx_balances_address_asset ON balances(address_id,asset_id) WHERE address_id IS NOT NULL;
     CREATE TABLE address_dictionary(address_id INTEGER PRIMARY KEY,address TEXT);
     CREATE TABLE prices(currency TEXT,day TEXT,usd REAL);
     CREATE TABLE tags(entity_id INTEGER,tag TEXT,source TEXT);
@@ -47,7 +51,7 @@ function database(): DatabaseSync {
     INSERT INTO collection_membership_evidence VALUES
       (1,'rare-pepe','collection'),(1,'rare-pepe','tokenscan'),(2,'rare-pepe','collection'),(3,'rare-pepe','collection');
     INSERT INTO asset_signals VALUES(1,298,0),(2,5000000,0),(3,100,1),(4,1,0);
-    INSERT INTO assets VALUES(5,7,'1');
+    INSERT INTO assets(asset_id,issuer_id,supply_normalized) VALUES(5,7,'1');
     INSERT INTO address_dictionary VALUES(10,'maker'),(11,'buyer');
     INSERT INTO tags VALUES(5,'stamp','computed');
   `);
@@ -207,8 +211,8 @@ test("the spread follows each early collection through 2021 and to the past year
   });
   const { spread } = cardMarketReport({
     cards: new Map([
-      [1, { asset: "FOWCARD", tags: ["force-of-will"], copies: 10 }],
-      [2, { asset: "LATER", tags: ["fake-rare"], copies: 10 }],
+      [1, { asset: "FOWCARD", tags: ["force-of-will"], copies: 10, made: 10 }],
+      [2, { asset: "LATER", tags: ["fake-rare"], copies: 10, made: 10 }],
     ]),
     rarePepes: [],
     sales: [
@@ -236,4 +240,22 @@ test("a Digirare sale counts once confirmed and is refused when malformed", () =
   assert.equal(parseDigirareFill(row)?.confirmedAt, 5);
   assert.equal(parseDigirareFill({ ...row, confirmed_at: null }), null);
   assert.throws(() => parseDigirareFill({ ...row, price_sats: "1" }));
+});
+
+test("a mostly burned issue counts by the copies left, and keeps how many were made", async () => {
+  const db = database();
+  db.exec(`
+    INSERT INTO prices VALUES('BTC','${day(now - 2 * DAY)}',100000);
+    INSERT INTO assets(asset_id,issuer_id,divisible) VALUES(1,7,1),(2,7,0);
+    INSERT INTO address_signals VALUES(20,1),(21,0);
+    INSERT INTO balances VALUES(20,2,'4999800'),(21,2,'50'),(20,1,'9800000000');
+  `);
+  const add = db.prepare(`INSERT INTO trades VALUES('dex',?,?,?,1,'XCP',10,50,11,10,NULL,NULL)`);
+  add.run("a", 1, now - 5 * DAY);
+  add.run("b", 2, now - 5 * DAY);
+  await refreshCardMarket(env(db), async () => []);
+  const row = db.prepare(`SELECT body FROM cache WHERE key=?`).get(CARD_MARKET_CACHE_KEY) as { body: string };
+  const report = (JSON.parse(row.body) as { result: CardMarketReport }).result;
+  const left = Object.fromEntries(report.recent.cards.map((card) => [card.asset, [card.copies, card.made]]));
+  assert.deepEqual(left, { RAREPEPE: [200, 298], TOKEN: [200, 5_000_000] });
 });

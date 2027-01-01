@@ -23,6 +23,20 @@ export function collectionCards(db: D1Database): Promise<CardRow[]> {
   );
 }
 
+/** Copies held by burn addresses, which the recorded supply still counts. */
+export function burnedCopies(db: D1Database): Promise<{ asset_id: number; burned: number }[]> {
+  return q<{ asset_id: number; burned: number }>(
+    db,
+    `SELECT balance.asset_id,
+            SUM(CAST(balance.quantity AS REAL)/(CASE WHEN assets.divisible=1 THEN 1e8 ELSE 1 END)) burned
+       FROM address_signals signal INDEXED BY idx_address_signals_burns
+       JOIN balances balance INDEXED BY idx_balances_address_asset ON balance.address_id=signal.address_id
+       JOIN assets ON assets.asset_id=balance.asset_id
+      WHERE signal.is_burn=1
+      GROUP BY balance.asset_id`,
+  );
+}
+
 export interface CardSaleRow {
   asset_id: number;
   block_time: number;

@@ -13,7 +13,9 @@ import type { StampMonthRow } from "#api/queries/card-market";
 export interface Card {
   asset: string;
   tags: readonly string[];
+  /** Copies left: made, less any sent to a burn address. */
   copies: number | null;
+  made: number | null;
 }
 
 /** Amounts are for the whole sale; `usd / quantity` is the price of one. */
@@ -160,6 +162,7 @@ function recentCards(
         {
           asset: card.asset,
           copies: card.copies,
+          made: card.made,
           sales: sold.length,
           usd: Math.round(usdOf(all)),
           typical_usd: rounded(typical),
@@ -346,7 +349,7 @@ export function cardMarketReport(input: CardMarketInput): CardMarketReport {
     rare_pepe_editions: RARE_PEPE_BANDS.map(([from, to]) => ({
       from,
       to,
-      cards: rarePepes.filter(({ copies }) => copies !== null && copies >= from && copies <= (to ?? Infinity)).length,
+      cards: rarePepes.filter(({ made }) => made !== null && made >= from && made <= (to ?? Infinity)).length,
     })),
     card_sales: Object.fromEntries(
       LONG_LIVED.map((asset) => [
