@@ -84,6 +84,16 @@ export interface CardMarketReport {
   quarters: CardMarketQuarter[];
   collection_from_year: number;
   collections: CardMarketCollection[];
+  /** How spending reached the early collections in 2021, a month at a time, and where each stands now. */
+  spread: {
+    from: string;
+    collections: {
+      tag: string;
+      months_usd: number[];
+      then: { sales: number; typical_usd: number };
+      recent: { sales: number; typical_usd: number };
+    }[];
+  };
   /** Share of dollars, sales and typical price since 2021 by how many copies a card has. */
   editions: { from: number; to: number; usd_pct: number; sales: number; typical_usd: number }[];
   rare_pepe_editions: { from: number; to: number | null; cards: number }[];

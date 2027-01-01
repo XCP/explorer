@@ -57,6 +57,17 @@ const LISTED_CARDS = 12;
 const LISTED_COLLECTIONS = 12;
 const LONG_LIVED = ["SATOSHICARD", "FDCARD", "RAREPEPE"];
 const PLOTTED_COLLECTIONS = ["rare-pepe", "spells-of-genesis", "fake-rare"];
+/** Collections from before 2018, in the order collectors rediscovered them. */
+const EARLY_COLLECTIONS = [
+  "rare-pepe",
+  "spells-of-genesis",
+  "sarutobi-island",
+  "force-of-will",
+  "age-of-chains",
+  "memorychain",
+  "oasis-mining",
+];
+const SPREAD_YEAR = 2021;
 const EDITION_BANDS = [
   [1, 1],
   [2, 25],
@@ -269,6 +280,30 @@ function collectionRows({ cards, sales, now }: CardMarketInput) {
     .map(([tag, total]) => ({ tag, usd: Math.round(total.usd), years_usd: total.years.map(Math.round) }));
 }
 
+function spreadRows({ cards, sales }: CardMarketInput, current: readonly CardSale[]): CardMarketReport["spread"] {
+  const within = (tag: string, rows: readonly CardSale[]) =>
+    rows.filter((sale) => whole(sale) && cards.get(sale.assetId)!.tags.includes(tag));
+  const typical = (rows: readonly CardSale[]) => ({
+    sales: rows.length,
+    typical_usd: rounded(median(rows.map(each))),
+  });
+  const boom = sales.filter((sale) => yearOf(sale.at) === SPREAD_YEAR);
+  return {
+    from: `${SPREAD_YEAR}-01`,
+    collections: EARLY_COLLECTIONS.map((tag) => {
+      const then = within(tag, boom);
+      const months = Array<number>(12).fill(0);
+      for (const sale of then) months[new Date(sale.at * 1000).getUTCMonth()]! += sale.usd;
+      return {
+        tag,
+        months_usd: months.map(Math.round),
+        then: typical(then),
+        recent: typical(within(tag, current)),
+      };
+    }),
+  };
+}
+
 function editionRows({ cards, sales }: CardMarketInput) {
   const all = usdOf(sales);
   const copiesOf = (sale: CardSale) => cards.get(sale.assetId)!.copies ?? 0;
@@ -306,6 +341,7 @@ export function cardMarketReport(input: CardMarketInput): CardMarketReport {
     quarters: quarterRows(input, sold),
     collection_from_year: COLLECTION_FROM_YEAR,
     collections: collectionRows(input),
+    spread: spreadRows(input, current),
     editions: editionRows(input),
     rare_pepe_editions: RARE_PEPE_BANDS.map(([from, to]) => ({
       from,
