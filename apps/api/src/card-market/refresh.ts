@@ -4,6 +4,7 @@ import {
   FIRST_YEAR,
   cardMarketReport,
   cardMarketSalesPlot,
+  fallenCards,
   type Card,
   type CardMarketInput,
   type CardSale,
@@ -14,13 +15,14 @@ import {
   addressIds,
   bitcoinDailyUsd,
   burnedCopies,
+  cardHolders,
   collectionCards,
   singleAssetSales,
   stampCensus,
   stampMonths,
 } from "#api/queries/card-market";
 
-export const CARD_MARKET_CACHE_KEY = "card-market:v5";
+export const CARD_MARKET_CACHE_KEY = "card-market:v6";
 export const CARD_MARKET_SALES_CACHE_KEY = "card-market:sales:v1";
 const REFRESH_SECONDS = 12 * 3_600;
 /** A failed build waits this long before the next, so an outage cannot rerun it every tick. */
@@ -70,11 +72,14 @@ async function readInput(db: D1Database, fills: readonly DigirareFill[], now: nu
   }
   sales.push(...(await digirareSales(db, fills, cards, bitcoin)));
   sales.sort((a, b) => a.at - b.at);
+  const fallen = fallenCards(sales, now).map(({ assetId }) => assetId);
+  const holders = new Map((await retryOverloadedRead(() => cardHolders(db, fallen))).map((row) => [row.asset_id, row]));
   const months = await retryOverloadedRead(() => stampMonths(db, STAMPS_FROM));
   return {
     cards,
     rarePepes,
     sales,
+    holders,
     bitcoin,
     stamps: { ...(await retryOverloadedRead(() => stampCensus(db))), months },
     now,
