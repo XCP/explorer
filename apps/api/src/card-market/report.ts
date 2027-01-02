@@ -70,7 +70,7 @@ const FALLEN = {
   wallets: 100,
   largest: 0.15,
 };
-const LONG_LIVED = ["SATOSHICARD", "FDCARD", "RAREPEPE", "NINJASUIT"];
+const LONG_LIVED = ["SATOSHICARD", "FDCARD", "RAREPEPE", "PEPEKACHU"];
 const PLOTTED_COLLECTIONS = ["rare-pepe", "spells-of-genesis", "fake-rare", "bitcorn"];
 /** Collections from before 2018, in the order collectors rediscovered them. */
 const EARLY_COLLECTIONS = [
