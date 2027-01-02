@@ -337,25 +337,6 @@ function editionRows({ cards, sales }: CardMarketInput) {
   });
 }
 
-/** One of each card that sold in both years, at its typical price in each, so a year of cheap sales is not a fall. */
-function sameCards(
-  cards: CardMarketInput["cards"],
-  then: readonly CardSale[],
-  now: readonly CardSale[],
-  tags: readonly string[],
-): CardMarketReport["last_year"]["same_cards"] {
-  const before = groupBy(then.filter(whole), (sale) => sale.assetId);
-  const after = groupBy(now.filter(whole), (sale) => sale.assetId);
-  const both = [...after.keys()].filter((id) => before.has(id));
-  const cost = (sold: ReadonlyMap<number, CardSale[]>, ids: readonly number[]) =>
-    Math.round(ids.reduce((sum, id) => sum + median(sold.get(id)!.map(each)), 0));
-  return tags.flatMap((tag) => {
-    const ids = both.filter((id) => cards.get(id)!.tags.includes(tag));
-    if (ids.length < MIN_SAME_CARDS) return [];
-    return [{ tag, cards: ids.length, then_usd: cost(before, ids), now_usd: cost(after, ids) }];
-  });
-}
-
 /** Each card that sold in both years against itself, so neither a dear card nor a year of cheap sales decides it. */
 function cardChanges(
   cards: CardMarketInput["cards"],
@@ -367,7 +348,13 @@ function cardChanges(
   const moves = [...groupBy(now.filter(whole), (sale) => sale.assetId)].flatMap(([assetId, after]) => {
     const earlier = before.get(assetId);
     if (!earlier) return [];
-    return [{ tags: cards.get(assetId)!.tags, left: median(after.map(each)) / median(earlier.map(each)) }];
+    return [
+      {
+        tags: cards.get(assetId)!.tags,
+        sales: earlier.length + after.length,
+        left: median(after.map(each)) / median(earlier.map(each)),
+      },
+    ];
   });
   const change = (rows: typeof moves) => Math.round(100 * (median(rows.map((row) => row.left)) - 1));
   return {
@@ -376,7 +363,9 @@ function cardChanges(
     change_pct: moves.length ? change(moves) : 0,
     collections: tags.flatMap((tag) => {
       const rows = moves.filter((row) => row.tags.includes(tag));
-      return rows.length < MIN_SAME_CARDS ? [] : [{ tag, cards: rows.length, change_pct: change(rows) }];
+      if (rows.length < MIN_SAME_CARDS) return [];
+      const sales = rows.reduce((sum, row) => sum + row.sales, 0);
+      return [{ tag, cards: rows.length, sales, change_pct: change(rows) }];
     }),
   };
 }
@@ -434,12 +423,6 @@ export function cardMarketReport(input: CardMarketInput): CardMarketReport {
     last_year: {
       year: lastYear,
       cards: recentCards(cards, inYear(lastYear), inYear(lastYear - 1)),
-      same_cards: sameCards(
-        cards,
-        inYear(SPREAD_YEAR),
-        inYear(lastYear),
-        collections.map(({ tag }) => tag),
-      ),
       card_changes: cardChanges(
         cards,
         inYear(SPREAD_YEAR),
