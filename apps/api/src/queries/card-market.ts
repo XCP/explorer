@@ -37,6 +37,25 @@ export function burnedCopies(db: D1Database): Promise<{ asset_id: number; burned
   );
 }
 
+/** Wallets holding each card, and the share in the largest. Burn addresses are not holders. */
+export function cardHolders(
+  db: D1Database,
+  assetIds: readonly number[],
+): Promise<{ asset_id: number; wallets: number; largest: number }[]> {
+  return q<{ asset_id: number; wallets: number; largest: number }>(
+    db,
+    `SELECT balance.asset_id, COUNT(DISTINCT COALESCE(balance.address_id,balance.utxo_address_id)) wallets,
+            MAX(CAST(balance.quantity AS REAL))/SUM(CAST(balance.quantity AS REAL)) largest
+       FROM json_each(?1) wanted
+      CROSS JOIN balances balance INDEXED BY idx_balances_asset_quantity
+         ON balance.asset_id=wanted.value AND CAST(balance.quantity AS INTEGER)>0
+       LEFT JOIN address_signals signal ON signal.address_id=COALESCE(balance.address_id,balance.utxo_address_id)
+      WHERE COALESCE(signal.is_burn,0)=0
+      GROUP BY balance.asset_id`,
+    JSON.stringify(assetIds),
+  );
+}
+
 export interface CardSaleRow {
   asset_id: number;
   block_time: number;

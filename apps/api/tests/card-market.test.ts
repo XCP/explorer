@@ -39,7 +39,8 @@ function database(): DatabaseSync {
     CREATE TABLE assets(asset_id INTEGER PRIMARY KEY,issuer_id INTEGER,supply_normalized TEXT,divisible INTEGER DEFAULT 0);
     CREATE TABLE address_signals(address_id INTEGER PRIMARY KEY,is_burn INTEGER);
     CREATE INDEX idx_address_signals_burns ON address_signals(address_id) WHERE is_burn=1;
-    CREATE TABLE balances(address_id INTEGER,asset_id INTEGER,quantity TEXT);
+    CREATE TABLE balances(address_id INTEGER,asset_id INTEGER,quantity TEXT,utxo_address_id INTEGER);
+    CREATE INDEX idx_balances_asset_quantity ON balances(asset_id,CAST(quantity AS INTEGER) DESC) WHERE CAST(quantity AS INTEGER)>0;
     CREATE UNIQUE INDEX idx_balances_address_asset ON balances(address_id,asset_id) WHERE address_id IS NOT NULL;
     CREATE TABLE address_dictionary(address_id INTEGER PRIMARY KEY,address TEXT);
     CREATE TABLE prices(currency TEXT,day TEXT,usd REAL);
@@ -223,6 +224,7 @@ test("the spread follows each early collection through 2021 and to the past year
       sale(2, Date.UTC(2021, 8, 1), 900),
       sale(1, Date.UTC(2026, 5, 1), 25),
     ],
+    holders: new Map(),
     bitcoin: [],
     stamps: { art: 0, makers: 0, months: [] },
     now: at,
@@ -259,6 +261,7 @@ test("last year prices the same cards against 2021, whatever else sold", () => {
       sale(1, 2025, 50),
       ...[1, 2, 3, 4, 5, 7].map((id) => sale(id, 2026, 10)),
     ],
+    holders: new Map(),
     bitcoin: [],
     stamps: { art: 0, makers: 0, months: [] },
     now: Date.UTC(2027, 2, 1) / 1000,
@@ -268,6 +271,33 @@ test("last year prices the same cards against 2021, whatever else sold", () => {
   const before = Object.fromEntries(last_year.cards.map((card) => [card.asset, card.before_usd]));
   assert.equal(before.CARD1, 50);
   assert.equal(before.CARD2, null);
+});
+
+test("a card is listed as still trading when it fell, still sells and is widely held", async () => {
+  const db = database();
+  const lastYear = new Date(now * 1000).getUTCFullYear() - 1;
+  const add = db.prepare(`INSERT INTO trades VALUES('dex',?,?,?,1,'XCP',10,?,?,10,NULL,NULL)`);
+  const hold = db.prepare(`INSERT INTO balances(address_id,asset_id,quantity,utxo_address_id) VALUES(?,?,?,?)`);
+  db.exec(`UPDATE asset_signals SET supply=200,low_quality=0; INSERT INTO address_signals VALUES(900,1)`);
+  // RAREPEPE is spread out, FAKED sits mostly in one wallet, and TOKEN held its price.
+  for (const [asset, nowUsd] of [
+    [1, 90],
+    [2, 1_500],
+    [3, 90],
+  ] as const) {
+    for (let i = 0; i < 10; i++) add.run(`then${asset}-${i}`, asset, Date.UTC(2021, 5, 1 + i) / 1000, 2_000, 100 + i);
+    for (let i = 0; i < 5; i++)
+      add.run(`now${asset}-${i}`, asset, Date.UTC(lastYear, 5, 1 + i) / 1000, nowUsd, 100 + i);
+    for (let i = 0; i < 99; i++) hold.run(1_000 + i, asset, "1", null);
+    hold.run(null, asset, asset === 3 ? "100" : "1", 2_000);
+    hold.run(900, asset, "500", null);
+  }
+  await refreshCardMarket(env(db), async () => []);
+  const row = db.prepare(`SELECT body FROM cache WHERE key=?`).get(CARD_MARKET_CACHE_KEY) as { body: string };
+  const report = (JSON.parse(row.body) as { result: CardMarketReport }).result;
+  assert.deepEqual(report.last_year.still_trading, [
+    { asset: "RAREPEPE", wallets: 100, sales: 5, then_usd: 2_000, now_usd: 90 },
+  ]);
 });
 
 test("a Digirare sale counts once confirmed and is refused when malformed", () => {
@@ -283,7 +313,7 @@ test("a mostly burned issue counts by the copies left, and keeps how many were m
     INSERT INTO prices VALUES('BTC','${day(now - 2 * DAY)}',100000);
     INSERT INTO assets(asset_id,issuer_id,divisible) VALUES(1,7,1),(2,7,0);
     INSERT INTO address_signals VALUES(20,1),(21,0);
-    INSERT INTO balances VALUES(20,2,'4999800'),(21,2,'50'),(20,1,'9800000000');
+    INSERT INTO balances(address_id,asset_id,quantity) VALUES(20,2,'4999800'),(21,2,'50'),(20,1,'9800000000');
   `);
   const add = db.prepare(`INSERT INTO trades VALUES('dex',?,?,?,1,'XCP',10,50,11,10,NULL,NULL)`);
   add.run("a", 1, now - 5 * DAY);

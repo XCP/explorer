@@ -38,6 +38,8 @@ export interface CardMarketInput {
   rarePepes: readonly Card[];
   /** Oldest first. */
   sales: readonly CardSale[];
+  /** Who holds the cards `fallenCards` names, by asset id. */
+  holders: ReadonlyMap<number, { wallets: number; largest: number }>;
   bitcoin: readonly { day: string; usd: number }[];
   stamps: { art: number; makers: number; months: readonly StampMonthRow[] };
   now: number;
@@ -58,6 +60,16 @@ const MIN_SALES_FOR_CHANGE = 4;
 const LISTED_CARDS = 12;
 const LISTED_COLLECTIONS = 12;
 const MIN_SAME_CARDS = 5;
+/** What it takes to be listed as fallen in price and still trading. */
+const FALLEN = {
+  thenUsd: 1_000,
+  thenSales: 10,
+  nowSales: 5,
+  nowBuyers: 4,
+  priceLeft: 0.1,
+  wallets: 100,
+  largest: 0.15,
+};
 const LONG_LIVED = ["SATOSHICARD", "FDCARD", "RAREPEPE", "NINJASUIT"];
 const PLOTTED_COLLECTIONS = ["rare-pepe", "spells-of-genesis", "fake-rare", "bitcorn"];
 /** Collections from before 2018, in the order collectors rediscovered them. */
@@ -73,8 +85,8 @@ const EARLY_COLLECTIONS = [
 const SPREAD_YEAR = 2021;
 const EDITION_BANDS = [
   [1, 1],
-  [2, 25],
-  [26, 100],
+  [2, 24],
+  [25, 100],
   [101, 300],
   [301, 1_000],
   [1_001, 10_000],
@@ -344,6 +356,37 @@ function sameCards(
   });
 }
 
+/** Cards with a real market in 2021 that still sell, for a tenth of the price or less. Dearest in 2021 first. */
+export function fallenCards(sales: readonly CardSale[], now: number) {
+  const inYear = (year: number) =>
+    groupBy(
+      sales.filter((sale) => whole(sale) && yearOf(sale.at) === year),
+      (sale) => sale.assetId,
+    );
+  const before = inYear(SPREAD_YEAR);
+  return [...inYear(yearOf(now) - 1)]
+    .flatMap(([assetId, after]) => {
+      const then = before.get(assetId) ?? [];
+      const thenUsd = median(then.map(each));
+      const nowUsd = median(after.map(each));
+      const traded = then.length >= FALLEN.thenSales && after.length >= FALLEN.nowSales;
+      if (!traded || buyersOf(after) < FALLEN.nowBuyers) return [];
+      if (thenUsd < FALLEN.thenUsd || nowUsd > thenUsd * FALLEN.priceLeft) return [];
+      return [{ assetId, sales: after.length, then_usd: rounded(thenUsd), now_usd: rounded(nowUsd) }];
+    })
+    .sort((a, b) => b.then_usd - a.then_usd);
+}
+
+function stillTrading({ cards, sales, holders, now }: CardMarketInput): CardMarketReport["last_year"]["still_trading"] {
+  return fallenCards(sales, now)
+    .flatMap(({ assetId, ...row }) => {
+      const held = holders.get(assetId);
+      if (!held || held.wallets < FALLEN.wallets || held.largest > FALLEN.largest) return [];
+      return [{ asset: cards.get(assetId)!.asset, wallets: held.wallets, ...row }];
+    })
+    .slice(0, LISTED_CARDS);
+}
+
 export function cardMarketReport(input: CardMarketInput): CardMarketReport {
   const { cards, rarePepes, sales, stamps, now } = input;
   const current = sales.filter((sale) => sale.at > now - YEAR);
@@ -372,6 +415,7 @@ export function cardMarketReport(input: CardMarketInput): CardMarketReport {
         inYear(lastYear),
         collections.map(({ tag }) => tag),
       ),
+      still_trading: stillTrading(input),
     },
     years: yearRows(input, sold),
     months: monthRows(input),
