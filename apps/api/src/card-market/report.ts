@@ -59,7 +59,7 @@ const LISTED_CARDS = 12;
 const LISTED_COLLECTIONS = 12;
 const MIN_SAME_CARDS = 5;
 const LONG_LIVED = ["SATOSHICARD", "FDCARD", "RAREPEPE", "NINJASUIT"];
-const PLOTTED_COLLECTIONS = ["rare-pepe", "spells-of-genesis", "fake-rare"];
+const PLOTTED_COLLECTIONS = ["rare-pepe", "spells-of-genesis", "fake-rare", "bitcorn"];
 /** Collections from before 2018, in the order collectors rediscovered them. */
 const EARLY_COLLECTIONS = [
   "rare-pepe",
