@@ -87,14 +87,13 @@ export interface CardMarketReport {
   last_year: {
     year: number;
     cards: CardMarketCard[];
-    /** One of each card that sold in both years, by collection, where there are enough to compare. */
-    same_cards: { tag: string; cards: number; then_usd: number; now_usd: number }[];
     /** How the typical price of a card moved since 2021, for the cards that sold in both years. */
     card_changes: {
       cards: number;
       up: number;
       change_pct: number;
-      collections: { tag: string; cards: number; change_pct: number }[];
+      /** `sales` counts both years. */
+      collections: { tag: string; cards: number; sales: number; change_pct: number }[];
     };
     /** Cards that sold well in 2021, are spread over many wallets, cost a fraction now and still sell. Dearest in 2021 first. */
     still_trading: { asset: string; wallets: number; sales: number; then_usd: number; now_usd: number }[];
