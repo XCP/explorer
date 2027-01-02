@@ -268,6 +268,12 @@ test("last year prices the same cards against 2021, whatever else sold", () => {
   });
   assert.equal(last_year.year, 2026);
   assert.deepEqual(last_year.same_cards, [{ tag: "rare-pepe", cards: 5, then_usd: 500, now_usd: 50 }]);
+  assert.deepEqual(last_year.card_changes, {
+    cards: 6,
+    up: 0,
+    change_pct: -90,
+    collections: [{ tag: "rare-pepe", cards: 5, change_pct: -90 }],
+  });
   const before = Object.fromEntries(last_year.cards.map((card) => [card.asset, card.before_usd]));
   assert.equal(before.CARD1, 50);
   assert.equal(before.CARD2, null);
