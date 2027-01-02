@@ -22,7 +22,7 @@ import {
   stampMonths,
 } from "#api/queries/card-market";
 
-export const CARD_MARKET_CACHE_KEY = "card-market:v6";
+export const CARD_MARKET_CACHE_KEY = "card-market:v7";
 export const CARD_MARKET_SALES_CACHE_KEY = "card-market:sales:v1";
 const REFRESH_SECONDS = 12 * 3_600;
 /** A failed build waits this long before the next, so an outage cannot rerun it every tick. */

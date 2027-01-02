@@ -356,6 +356,31 @@ function sameCards(
   });
 }
 
+/** Each card that sold in both years against itself, so neither a dear card nor a year of cheap sales decides it. */
+function cardChanges(
+  cards: CardMarketInput["cards"],
+  then: readonly CardSale[],
+  now: readonly CardSale[],
+  tags: readonly string[],
+): CardMarketReport["last_year"]["card_changes"] {
+  const before = groupBy(then.filter(whole), (sale) => sale.assetId);
+  const moves = [...groupBy(now.filter(whole), (sale) => sale.assetId)].flatMap(([assetId, after]) => {
+    const earlier = before.get(assetId);
+    if (!earlier) return [];
+    return [{ tags: cards.get(assetId)!.tags, left: median(after.map(each)) / median(earlier.map(each)) }];
+  });
+  const change = (rows: typeof moves) => Math.round(100 * (median(rows.map((row) => row.left)) - 1));
+  return {
+    cards: moves.length,
+    up: moves.filter((row) => row.left > 1).length,
+    change_pct: moves.length ? change(moves) : 0,
+    collections: tags.flatMap((tag) => {
+      const rows = moves.filter((row) => row.tags.includes(tag));
+      return rows.length < MIN_SAME_CARDS ? [] : [{ tag, cards: rows.length, change_pct: change(rows) }];
+    }),
+  };
+}
+
 /** Cards with a real market in 2021 that still sell, for a tenth of the price or less. Dearest in 2021 first. */
 export function fallenCards(sales: readonly CardSale[], now: number) {
   const inYear = (year: number) =>
@@ -410,6 +435,12 @@ export function cardMarketReport(input: CardMarketInput): CardMarketReport {
       year: lastYear,
       cards: recentCards(cards, inYear(lastYear), inYear(lastYear - 1)),
       same_cards: sameCards(
+        cards,
+        inYear(SPREAD_YEAR),
+        inYear(lastYear),
+        collections.map(({ tag }) => tag),
+      ),
+      card_changes: cardChanges(
         cards,
         inYear(SPREAD_YEAR),
         inYear(lastYear),
